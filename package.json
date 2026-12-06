@@ -11,7 +11,8 @@
     "test": "node --test test/*.test.mjs",
     "test:parity": "node scripts/check-tool-parity.mjs",
     "test:memory": "node scripts/selftest-memory.mjs",
-    "selftest": "node scripts/check-tool-parity.mjs && node --test test/*.test.mjs"
+    "selftest": "node scripts/check-tool-parity.mjs && node scripts/verify-readme-claims.mjs && node --test test/*.test.mjs",
+    "test:claims": "node scripts/verify-readme-claims.mjs"
   },
   "keywords": [
     "ai-agent",

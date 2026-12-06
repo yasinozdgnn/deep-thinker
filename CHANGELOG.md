@@ -62,9 +62,11 @@ and adds a 66-test suite so it cannot drift back.
 
 ### Added
 
-- 66 tests (`node:test`) covering paths, shells, injection payloads, sandbox kill escalation,
+- 69 tests (`node:test`) covering paths, shells, injection payloads, sandbox kill escalation,
   JSON repair, scanner accuracy, placeholder handling and handler result shape.
-- `scripts/check-tool-parity.mjs` and `scripts/selftest-memory.mjs`.
+- `scripts/check-tool-parity.mjs`, `scripts/selftest-memory.mjs` and
+  `scripts/verify-readme-claims.mjs` — the last one checks all 50 factual claims in the README
+  against the code, so the documentation cannot drift from the implementation again.
 - `helpers/env.js`, `helpers/command-guard.js`, `security/rules.js`, `security/scanner.js`,
   `security/capabilities.js`, `memory/semantic-search.js`, `learning/tracker.js`.
 - 21 new tools completing the advertised surface (docker/terraform/k8s generators, test

@@ -83,7 +83,7 @@ deep-think config set model=deepseek-v4.1-flash
 |---|---|---|
 | **Swarm pipeline** | Real | architect → shard → `TODO.md` → coder → QA, with a **bounded re-audit loop** (max 2 rounds) and a final integrity gate. Unparseable QA output is reported as `UNKNOWN`, never as PASS. |
 | **88 tools** | Real | Every declared tool has an implementation and vice versa — enforced by `npm run test:parity`. |
-| **Static security scanner** | Real | 30+ rules over files that are actually read; each finding carries file, line, CWE and severity. Dependency advisories come from a real `npm audit`. |
+| **Static security scanner** | Real | 29 rules over files that are actually read; each finding carries file, line, CWE and severity. Dependency advisories come from a real `npm audit`. |
 | **Project search (RAG)** | Real, lexical | Local TF-IDF vectors with cosine similarity. No embeddings, no network call, no API cost. |
 | **Execution sandbox** | Real, partial | Own process group, hard SIGTERM→SIGKILL escalation, no inherited secrets, capped output. **Not** filesystem or network isolated — see below. |
 | **Command execution** | Real, guarded | Binary allow-list, **never** through a shell (`spawn` + argv array). Shells are blocked outright. |
@@ -134,21 +134,24 @@ docker run --rm --network none -v "$PWD:/work" -w /work node:22 node script.mjs
 
 | Category | Count | Examples |
 |---|---|---|
-| Core / chat | 5 | `deep_think_chat`, `detect_tool`, `analyze_task` |
-| Files | 8 | `read_file`, `write_file`, `search_in_files`, `analyze_directory` |
-| Code analysis | 8 | `explain_code`, `find_bugs`, `refactor_code`, `generate_tests` |
-| Git | 8 | `git_history`, `git_diff_explain`, `pr_review`, `git_commit` |
+| Agent, memory & watcher | 19 | `plan_task`, `execute_plan`, `delegate_to_swarm`, `index_codebase`, `semantic_search`, `start_watcher` |
+| Security | 9 | `security_scan`, `secrets_scanner`, `dependency_audit`, `api_security`, `security_capabilities` |
+| Files | 7 | `read_file`, `write_file`, `search_in_files`, `analyze_directory`, `read_related_files` |
+| Code analysis | 7 | `explain_code`, `find_bugs`, `fix_bugs`, `refactor_code`, `optimize_code`, `find_references` |
+| Testing | 7 | `generate_tests`, `generate_docs`, `create_readme`, `generate_e2e_tests`, `mock_generator` |
+| Git | 6 | `git_history`, `git_diff_explain`, `pr_review`, `generate_commit_message`, `resolve_conflicts` |
+| Project | 6 | `create_project`, `add_dependency`, `architecture_review`, `tech_stack_migration` |
+| Architect | 5 | `design_system`, `analyze_architecture`, `generate_blueprint`, `visualize_architecture` |
+| API | 4 | `openapi_spec`, `api_client_generator`, `graphql_schema`, `api_migration` |
+| Database | 4 | `analyze_query`, `explain_schema`, `suggest_indexes`, `review_migration` |
+| DevOps | 4 | `generate_dockerfile`, `generate_github_actions`, `k8s_manifest`, `terraform_module` |
+| Core / chat | 4 | `deep_think_chat`, `deep_think_code`, `deep_think_verbose`, `auto_detect` |
 | Execution | 3 | `run_in_sandbox`, `execute_command`, `list_allowed_commands` |
-| Security | 9 | `security_scan`, `secrets_scanner`, `dependency_audit`, `security_capabilities` |
-| Database | 5 | `analyze_query`, `explain_schema`, `suggest_indexes` |
-| DevOps | 5 | `generate_dockerfile`, `generate_github_actions`, `k8s_manifest` |
-| Testing | 6 | `generate_e2e_tests`, `mock_generator`, `load_test_script` |
-| Architecture | 6 | `design_system`, `visualize_architecture`, `architecture_review` |
-| Swarm / agent | 12 | `run_swarm`, `execute_plan`, `execute_mission`, `get_insights` |
-| Memory | 5 | `index_codebase`, `semantic_search`, `remember`, `recall` |
+| OpenCode | 3 | `opencode_run`, `opencode_run_with_thinking`, `opencode_go_run` |
 
 From inside the agent, `list_allowed_commands` and `security_capabilities` print the live
 policy and the exact limits of the scanner.
+
 
 ---
 
@@ -168,7 +171,7 @@ sandbox/            hardened child-process runner
 memory/             TF-IDF vector store, semantic search, SQLite/JSON persistence
 learning/           execution statistics that actually feed tool ranking
 watcher/            file watcher + trigger manager
-test/               66 tests (node:test), no network required
+test/               69 tests (node:test), no network required
 ```
 
 ---
@@ -176,10 +179,11 @@ test/               66 tests (node:test), no network required
 ## Testing
 
 ```bash
-npm test              # 66 tests, ~4s, no API key needed
+npm test              # 69 tests, ~4s, no API key needed
 npm run test:parity   # tool schema ↔ handler parity (fails if drift appears)
+npm run test:claims   # every factual claim in this README, checked against the code
 npm run test:memory   # memory / learning / watcher / proxy self-test
-npm run selftest      # parity + tests
+npm run selftest      # parity + README claims + tests
 ```
 
 The suite covers the security invariants specifically: path-escape attempts, shell and

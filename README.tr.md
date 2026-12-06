@@ -56,7 +56,7 @@ deep-think status | models | config list
 ## Test
 
 ```bash
-npm test              # 66 test, ~4 sn, API anahtarı gerekmez
+npm test              # 69 test, ~4 sn, API anahtarı gerekmez
 npm run test:parity   # araç şeması ↔ handler eşleşmesi
 npm run test:memory   # bellek/öğrenme/watcher/proxy öz-testi
 ```
