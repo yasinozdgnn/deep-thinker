@@ -15,7 +15,7 @@ Tam dokümantasyon İngilizce: **[README.md](README.md)**. Bu dosya sadece hızl
 
 ## Ne işe yarar
 
-Kod planlayan, yazan ve denetleyen bir terminal ajanı. 88 araç, bir swarm hattı
+Kod planlayan, yazan ve denetleyen bir terminal ajanı. 91 araç, bir swarm hattı
 (mimar → görev bölücü → kodlayıcı → QA), proje içi yerel arama indeksi ve statik güvenlik
 tarayıcısı içerir. OpenCode Go, OpenCode Zen, OpenRouter veya Gemini ile çalışır.
 
@@ -56,7 +56,7 @@ deep-think status | models | config list
 ## Test
 
 ```bash
-npm test              # 69 test, ~4 sn, API anahtarı gerekmez
+npm test              # 101 test, ~4 sn, API anahtarı gerekmez
 npm run test:parity   # araç şeması ↔ handler eşleşmesi
 npm run test:memory   # bellek/öğrenme/watcher/proxy öz-testi
 ```

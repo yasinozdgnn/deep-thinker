@@ -3,6 +3,49 @@
 All notable changes to this project. Format: [Keep a Changelog](https://keepachangelog.com/),
 versioning: [SemVer](https://semver.org/).
 
+## [2.1.0] — 2026-12-06
+
+Delivers the capabilities the 1.x README claimed but never implemented, plus the two swarm
+bugs found by running the tool against a real task.
+
+### Added — features the old README promised
+
+- **Real OS-level sandbox isolation** (`DEEP_THINKER_SANDBOX_MODE=strict`). Filesystem access
+  outside the run directory is denied by Node's permission model (`ERR_ACCESS_DENIED` measured)
+  and the child gets a fresh network namespace via `unshare -n` (outbound request returns
+  `EAI_AGAIN` measured). `describeIsolation()` reports exactly which layers were enforced on
+  every run, including the honest gap: non-Node interpreters get the network namespace but not
+  filesystem denial.
+- **Real neural embeddings, opt-in.** `memory/embeddings.js` loads
+  `@huggingface/transformers` lazily (`Xenova/all-MiniLM-L6-v2`, 384-d, local ONNX, no API
+  call). Pass `backend: "embedding"` to `index_codebase` / `semantic_search`. It lives in
+  `optionalDependencies`, so a base install downloads nothing and the default stays offline
+  TF-IDF. Mixing backends is detected and reported instead of silently scoring garbage.
+- **Coding-convention detection** (`analyze_style`). Measures indent, quotes, semicolons,
+  module system, naming case, line width, trailing newline, test framework and import order
+  from real files, with sample sizes and per-field confidence, then injects the measured block
+  into the coder prompt so generated code matches the repository it lands in.
+- **`generate_changelog`** — real `git log` range, conventional-commit grouping, honest refusal
+  on an empty range or a non-repository (never an invented changelog).
+- **`docker_build_image`** — actually runs `docker build` through `spawn` with an argv array,
+  only when `DEEP_THINKER_ALLOW_DOCKER=1`; reports the real exit code and docker's own output.
+- **`--lang` / `AI_LANG`** — prose language for answers while code, identifiers and JSON keys
+  stay English. `callAIJson` is deliberately unaffected.
+
+### Fixed
+
+- **Duplicate file writes in the swarm.** Three parallel tasks targeting the same path wrote it
+  three times and reported "3 file(s) written" for one file. Deduplication now happens across
+  the whole batch: measured after the fix — `⚠ 2 duplicate file target(s) … writing each path
+  once` → `✔ Batch done! 1 file(s) written`.
+- **The style profile never reached the swarm.** The orchestrator built `new CoderAgent()`
+  without a project path, so the measured-conventions block could not render. Passed through
+  the coder context.
+- **`--provider` / key resolution** for the aliases actually shipped by the platform
+  (`OPENCODE_GO_API_KEY`, `OPENCODE_ZEN_API_KEY`).
+- Test count, tool count and every documentation claim re-verified by
+  `scripts/verify-readme-claims.mjs` (now 53 checks, still zero drift).
+
 ## [2.0.0] — 2026-12-06
 
 A full audit-and-repair pass. The 1.x tree advertised features it did not implement and

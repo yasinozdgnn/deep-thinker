@@ -17,14 +17,16 @@ export const executionHandlers = {
     }
 
     const result = await sandbox.execute(code, language, Array.isArray(dependencies) ? dependencies : []);
+    const iso = result.isolation || sandbox.describeIsolation(language);
 
     const body =
       `📦 **Sandbox Execution Result**\n\n` +
       `Status: ${result.success ? '✅ Success' : '❌ Failed'}\n` +
       `Time: ${result.executionTime}ms\n` +
-      `Note: the sandbox isolates the process (own directory, no inherited secrets, hard kill), ` +
-      `but it does NOT provide filesystem or network isolation.\n\n` +
-      `**Stdout:**\n\`\`\`text\n${result.stdout || '(empty)'}\n\`\`\`\n\n` +
+      `Mode: ${iso.mode}\n` +
+      `Isolation — filesystem: ${iso.filesystem} · child process: ${iso.childProcess} · network: ${iso.network}\n` +
+      (iso.note ? `Note: ${iso.note}\n` : '') +
+      `\n**Stdout:**\n\`\`\`text\n${result.stdout || '(empty)'}\n\`\`\`\n\n` +
       `**Stderr:**\n\`\`\`text\n${result.stderr || '(empty)'}\n\`\`\``;
 
     return { ...text(body), isError: !result.success };

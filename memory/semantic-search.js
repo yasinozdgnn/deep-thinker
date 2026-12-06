@@ -3,25 +3,37 @@
  *
  * HONEST DESCRIPTION OF THE RANKING
  * ---------------------------------
- * Stage 1 (always on, no network, no API key) is a **local TF-IDF
- * bag-of-words cosine ranking** performed by `SimpleVectorStore`. It is
- * genuine vector maths over real vectors, but the vectors are lexical, not
- * neural: it matches shared/stemmed vocabulary weighted by rarity. It is NOT
- * an embedding model and it will not link "car" to "automobile" unless both
- * words appear in the corpus.
+ * Backend `tfidf` (the DEFAULT, no package, no network, no API key) is a
+ * **local TF-IDF bag-of-words cosine ranking** performed by
+ * `SimpleVectorStore`. It is genuine vector maths over real vectors, but the
+ * vectors are lexical, not neural: it matches shared/stemmed vocabulary
+ * weighted by rarity. It is NOT an embedding model and it will not link "car"
+ * to "automobile" unless both words appear in the corpus.
+ *
+ * Backend `embedding` (OPT-IN, `{ backend: 'embedding' }`) ranks with real
+ * neural sentence embeddings — `memory/embeddings.js`, Xenova/all-MiniLM-L6-v2,
+ * 384 dense dims, onnxruntime, fully local (no API call). It requires the
+ * optional package `@huggingface/transformers` and a ~90 MB model download on
+ * first use; if it is unavailable the search FALLS BACK to TF-IDF and says so.
+ *
+ * The `backend` field of every result states which backend actually produced
+ * the ranking, never what was requested. `backendRequested` keeps the request.
  *
  * Stage 2 (opt-in only, `{ rerank: true }`) sends the top-N stage-1 candidates
  * to an LLM for re-ordering. It never *finds* anything new; it can only
  * permute/annotate what stage 1 retrieved, and if the LLM call fails the
  * stage-1 ordering is returned unchanged with `degraded: true`.
- *
- * `backend` in the result always states which stages actually ran.
  */
 
 import path from 'node:path';
 import { SimpleVectorStore } from './SimpleVectorStore.js';
+import { isAvailable, embed, describe as describeEmbeddings } from './embeddings.js';
 
 export const DEFAULT_INDEX_FILE = '.deep-thinker-memory.json';
+export const BACKENDS = Object.freeze(['tfidf', 'embedding']);
+
+const TFIDF_LABEL = 'tf-idf-cosine (local, bag-of-words)';
+
 
 export class SemanticSearch {
   /**
@@ -57,9 +69,10 @@ export class SemanticSearch {
    * @param {object} [options]
    * @param {number} [options.k=5] number of hits returned
    * @param {number} [options.minScore=0.01] cosine floor
+   * @param {'tfidf'|'embedding'} [options.backend='tfidf'] ranking backend; 'embedding' is opt-in
    * @param {boolean} [options.rerank=false] opt-in LLM second stage
    * @param {number} [options.rerankPool=8] how many stage-1 hits the LLM sees
-   * @returns {Promise<{query:string, backend:string, totalDocs:number, results:Array<object>, rerank:object|null}>}
+   * @returns {Promise<{query:string, backend:string, backendRequested:string, embedding:object|null, totalDocs:number, results:Array<object>, rerank:object|null}>}
    */
   async search(query, options = {}) {
     const {
@@ -73,18 +86,65 @@ export class SemanticSearch {
       throw new TypeError('search() requires a non-empty query string');
     }
 
+    const requested = options.backend === 'embedding' ? 'embedding' : 'tfidf';
+
     await this.load();
 
+    // ── backend selection: opt-in neural, honest fallback ────────
+    let queryEmbedding = null;
+    let embeddingInfo = null;
+    let backendNote = null;
+
+    if (requested === 'embedding') {
+      if (!isAvailable()) {
+        backendNote =
+          'neural embeddings requested but the optional package "@huggingface/transformers" is not ' +
+          'installed (npm install @huggingface/transformers — ~90 MB model on first use); fell back to TF-IDF';
+      } else {
+        try {
+          queryEmbedding = await embed(query);
+          const described = describeEmbeddings();
+          embeddingInfo = { model: described.model, dim: queryEmbedding.length };
+        } catch (err) {
+          backendNote = `neural embedding backend failed (${err.message}); fell back to TF-IDF`;
+        }
+      }
+    }
+
+    const poolSize = Math.max(k, rerank ? rerankPool : k);
+    const { results: hits, meta } = this.store.searchWithMeta(query, poolSize, {
+      minScore,
+      embedding: queryEmbedding,
+      fallbackToTfidf: true
+    });
+
+    const usedEmbedding = meta.effectiveKind === 'embedding';
+    let backend = usedEmbedding
+      ? `neural-embeddings (${embeddingInfo?.model || describeEmbeddings().model}, ${meta.queryDim}-d, local ONNX — no API call)`
+      : TFIDF_LABEL;
+
+    if (backendNote) backend += ` — ${backendNote}`;
+    if (meta.fellBack) backend += ' — fell back to TF-IDF for this index';
+    // Nothing was scored because the query and the index disagree on vector kind:
+    // say that instead of labelling an empty list with a ranking method.
+    if (hits.length === 0 && meta.mismatch && !usedEmbedding && !meta.fellBack) {
+      backend = `${TFIDF_LABEL} — no ranking: query and index use different vector kinds (see note)`;
+    }
     const totalDocs = this.store.size();
-    const hits = this.store.search(query, Math.max(k, rerank ? rerankPool : k), { minScore });
 
     const result = {
       query,
-      backend: 'tf-idf-cosine (local, bag-of-words)',
+      backend,
+      backendRequested: requested,
+      embedding: usedEmbedding ? embeddingInfo : null,
       totalDocs,
+      mismatch: meta.mismatch,
+      skippedDocs: meta.skippedDocs,
+      note: meta.note,
       results: hits.map(hit => ({
         id: hit.id,
         score: Number(hit.score.toFixed(4)),
+        vectorKind: hit.vectorKind,
         summary: hit.summary,
         tags: hit.tags,
         matchedTerms: hit.matchedTerms.slice(0, 12)

@@ -79,6 +79,140 @@ async function askModel(prompt, label) {
   }
 }
 
+/**
+ * Conventional-commit sections, in output order. Any subject that does not start with one
+ * of these prefixes (including merges, reverts and free-form messages) goes to `Changes`,
+ * so a commit is never dropped from the changelog just because it is unconventional.
+ */
+const CHANGELOG_SECTIONS = [
+  ['feat', 'Features'],
+  ['fix', 'Bug Fixes'],
+  ['refactor', 'Refactoring'],
+  ['perf', 'Performance'],
+  ['docs', 'Documentation'],
+  ['test', 'Tests'],
+  ['chore', 'Chores'],
+];
+const CHANGELOG_OTHER = 'Changes';
+const CONVENTIONAL_RE = /^(feat|fix|refactor|perf|docs|test|chore)(\([^)\n]*\))?!?:\s*\S/;
+
+/** "feat(api)!: add x" -> "feat"; "Update readme" -> null (neutral bucket). */
+function conventionalType(subject) {
+  const match = CONVENTIONAL_RE.exec(String(subject || '').trim());
+  return match ? match[1] : null;
+}
+
+/** `%h%x1f%s` lines -> [{hash, subject}]. Malformed lines are skipped, not invented. */
+function parseCommitLines(raw) {
+  return String(raw || '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const sep = line.indexOf('\x1f');
+      return sep === -1
+        ? { hash: line, subject: '' }
+        : { hash: line.slice(0, sep).trim(), subject: line.slice(sep + 1).trim() };
+    })
+    .filter((commit) => commit.hash && commit.subject);
+}
+
+/**
+ * Decide which range to report on, using real refs only.
+ * @returns {Promise<{ok:true, from:string|null, to:string, rangeArgs:string[], note:string}|{ok:false, error:string}>}
+ */
+async function resolveChangelogRange(repoPath, args) {
+  const explicitFrom = typeof args.from === 'string' ? args.from.trim() : '';
+  const explicitTo = typeof args.to === 'string' ? args.to.trim() : '';
+  const to = explicitTo || 'HEAD';
+
+  if (explicitFrom) {
+    return {
+      ok: true,
+      from: explicitFrom,
+      to,
+      rangeArgs: [`${explicitFrom}..${to}`],
+      note: 'range supplied by the caller',
+    };
+  }
+
+  const lastTag = await runGit(repoPath, ['describe', '--tags', '--abbrev=0', to]);
+  if (lastTag.ok && lastTag.stdout.trim()) {
+    const tag = lastTag.stdout.trim();
+    return { ok: true, from: tag, to, rangeArgs: [`${tag}..${to}`], note: `default range: last tag (${tag})..${to}` };
+  }
+
+  // No tag yet. HEAD~20..HEAD is the documented default, but it does not resolve in a
+  // repository with fewer than 20 commits — fall back to the full history of `to` and say so.
+  const countResult = await runGit(repoPath, ['rev-list', '--count', to]);
+  if (!countResult.ok) {
+    return { ok: false, error: `Cannot resolve "${to}" in ${repoPath}: ${countResult.stderr.trim() || '(no stderr)'}` };
+  }
+  const total = parseInt(countResult.stdout.trim(), 10);
+  if (Number.isFinite(total) && total <= 20) {
+    return {
+      ok: true,
+      from: null,
+      to,
+      rangeArgs: [to],
+      note: `default range: full history of ${to} (no tag, and the repository has only ${total} commit(s))`,
+    };
+  }
+
+  return { ok: true, from: 'HEAD~20', to, rangeArgs: [`HEAD~20..${to}`], note: `default range: HEAD~20..${to} (no tag found)` };
+}
+
+/**
+ * Render the grouped changelog. The body is capped at MAX_DIFF_CHARS so a huge history
+ * cannot flood the caller; every omission is stated with the exact number of commits.
+ */
+function renderChangelog(commits, meta) {
+  const buckets = new Map(CHANGELOG_SECTIONS.map(([type]) => [type, []]));
+  buckets.set('other', []);
+  for (const commit of commits) {
+    const type = conventionalType(commit.subject);
+    buckets.get(type && buckets.has(type) ? type : 'other').push(commit);
+  }
+
+  const header = [
+    '# Changelog',
+    '',
+    `Range: \`${meta.from ? `${meta.from}..${meta.to}` : meta.to}\` — ${meta.total} commit(s)` +
+      (meta.total > commits.length ? `, newest ${commits.length} read (maxCommits=${meta.maxCommits})` : '') +
+      '.',
+    `Source: ${meta.note}. Merge commits are excluded.`,
+    '',
+    '',
+  ].join('\n');
+
+  const sections = [];
+  let budget = Math.max(1000, MAX_DIFF_CHARS - header.length);
+  let rendered = 0;
+
+  for (const [type, label] of [...CHANGELOG_SECTIONS, ['other', CHANGELOG_OTHER]]) {
+    const group = buckets.get(type);
+    if (group.length === 0) continue;
+
+    const bullets = [];
+    for (const commit of group) {
+      const line = `- \`${commit.hash}\` ${commit.subject}\n`;
+      if (bullets.length > 0 && line.length > budget) break;
+      bullets.push(line);
+      budget -= line.length;
+      rendered++;
+    }
+    if (bullets.length === 0) continue;
+    sections.push(`## ${label} (${group.length})\n\n${bullets.join('')}`);
+  }
+
+  const omitted = commits.length - rendered;
+  const footer = omitted > 0
+    ? `\n_Capped at ${MAX_DIFF_CHARS} characters (DEEP_THINKER_MAX_DIFF_CHARS): ${omitted} commit(s) from this range are not listed above._\n`
+    : '';
+
+  return { markdown: `${header}${sections.join('\n')}${sections.length ? '\n' : ''}${footer}`, rendered, omitted };
+}
+
 export const gitOpsHandlers = {
   git_diff_explain: async (args = {}) => {
     const repoPath = repoOf(args);
@@ -230,5 +364,76 @@ export const gitOpsHandlers = {
       'Git History Analysis'
     );
     return answer.ok ? ok(answer.text) : fail(answer.text);
+  },
+
+  /**
+   * generate_changelog — real history only.
+   *
+   * Every line of the output comes from `git log`: subjects and short hashes are reported
+   * verbatim, and an empty range is an error instead of a plausible-looking empty section
+   * list. Nothing here asks the model for a summary, so nothing can be invented.
+   */
+  generate_changelog: async (args = {}) => {
+    const repoPath = repoOf(args);
+    const notRepo = await assertRepo(repoPath);
+    if (notRepo) return fail(notRepo);
+
+    const maxCommits = Math.min(Math.max(parseInt(args.maxCommits, 10) || 200, 1), 1000);
+
+    const range = await resolveChangelogRange(repoPath, args);
+    if (!range.ok) return fail(range.error);
+
+    const countResult = await runGit(repoPath, ['rev-list', '--no-merges', '--count', ...range.rangeArgs]);
+    if (!countResult.ok) {
+      return fail(
+        `\`git rev-list ${range.rangeArgs.join(' ')}\` failed in ${repoPath} (exit ${countResult.code}): ` +
+          `${countResult.stderr.trim() || '(no stderr)'}. No changelog was produced.`
+      );
+    }
+    const total = parseInt(countResult.stdout.trim(), 10) || 0;
+
+    if (total === 0) {
+      return fail(
+        `No commits in \`${range.from ? `${range.from}..${range.to}` : range.to}\` — the range is empty, so there is ` +
+          `nothing to report and no changelog was invented. Widen the range (pass a real \`from\` ref) or check ` +
+          `that \`${range.to}\` exists.`
+      );
+    }
+
+    const log = await runGit(repoPath, [
+      'log',
+      ...range.rangeArgs,
+      '--no-merges',
+      `-n${maxCommits}`,
+      '--pretty=format:%h%x1f%s',
+    ]);
+    if (!log.ok) {
+      return fail(
+        `\`git log ${range.rangeArgs.join(' ')}\` failed in ${repoPath} (exit ${log.code}): ` +
+          `${log.stderr.trim() || '(no stderr)'}. No changelog was produced.`
+      );
+    }
+
+    const commits = parseCommitLines(log.stdout);
+    if (commits.length === 0) {
+      return fail(
+        `git reported ${total} commit(s) in \`${range.rangeArgs.join(' ')}\` but returned no readable subject lines, ` +
+          `so no changelog was produced. Re-run with DEEP_THINKER_DEBUG to inspect the raw log.`
+      );
+    }
+
+    const rendered = renderChangelog(commits, {
+      from: range.from,
+      to: range.to,
+      total,
+      note: range.note,
+      maxCommits,
+    });
+
+    const truncatedNote = total > commits.length
+      ? `\n_Only the newest ${commits.length} of ${total} commits in this range were read (maxCommits=${maxCommits})._\n`
+      : '';
+
+    return ok(`${rendered.markdown}${truncatedNote}`);
   },
 };

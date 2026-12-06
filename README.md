@@ -13,7 +13,7 @@ node bin/cli.js "explain what this project does"
 
 ## What this is
 
-A terminal agent that plans, writes and audits code. It ships 88 tools, a swarm pipeline
+A terminal agent that plans, writes and audits code. It ships 91 tools, a swarm pipeline
 (architect → task splitter → coder → QA), a project-aware local search index, and a static
 security scanner. It runs against OpenCode Go, OpenCode Zen, OpenRouter or Gemini.
 
@@ -82,13 +82,17 @@ deep-think config set model=deepseek-v4.1-flash
 | Capability | Status | How it works |
 |---|---|---|
 | **Swarm pipeline** | Real | architect → shard → `TODO.md` → coder → QA, with a **bounded re-audit loop** (max 2 rounds) and a final integrity gate. Unparseable QA output is reported as `UNKNOWN`, never as PASS. |
-| **88 tools** | Real | Every declared tool has an implementation and vice versa — enforced by `npm run test:parity`. |
+| **91 tools** | Real | Every declared tool has an implementation and vice versa — enforced by `npm run test:parity`. |
 | **Static security scanner** | Real | 29 rules over files that are actually read; each finding carries file, line, CWE and severity. Dependency advisories come from a real `npm audit`. |
-| **Project search (RAG)** | Real, lexical | Local TF-IDF vectors with cosine similarity. No embeddings, no network call, no API cost. |
-| **Execution sandbox** | Real, partial | Own process group, hard SIGTERM→SIGKILL escalation, no inherited secrets, capped output. **Not** filesystem or network isolated — see below. |
+| **Project search (RAG)** | Real, lexical by default | Local TF-IDF vectors with cosine similarity: no network call, no API cost. Opt-in `backend: "embedding"` swaps in real neural embeddings (`Xenova/all-MiniLM-L6-v2`, 384-d, local ONNX) — needs `npm install @huggingface/transformers` and a ~90 MB one-time model download; without it the search falls back to TF-IDF and says so. |
+| **Execution sandbox** | Real, optional OS isolation | `normal` mode: own process group, hard SIGTERM→SIGKILL escalation, no inherited secrets, capped output. `strict` mode (`DEEP_THINKER_SANDBOX_MODE=strict`) adds **real filesystem denial** (Node's `--permission`, verified `ERR_ACCESS_DENIED`) and a **fresh network namespace** (`unshare -n`, verified `EAI_AGAIN`). `describeIsolation()` reports exactly what is active. |
+| **Neural embeddings (opt-in)** | Real | `npm install @huggingface/transformers` (~90 MB, once) and pass `backend: "embedding"` to `index_codebase` / `semantic_search`. Local ONNX MiniLM, no API call. The default stays offline TF-IDF. |
+| **Coding-convention detection** | Real | `analyze_style` measures indent, quotes, semicolons, module system, naming, line width, test framework from real files and injects the measured block into the coder prompt. |
+| **Changelog generation** | Real | `generate_changelog` reads real history via `git log`, groups by conventional-commit type, refuses to invent an empty range. |
 | **Command execution** | Real, guarded | Binary allow-list, **never** through a shell (`spawn` + argv array). Shells are blocked outright. |
 | **Filesystem access** | Real, confined | Every path is resolved and proven to stay inside the workspace root, symlinks included. |
 | **Learning / telemetry** | Real | Tool success rates, durations and error classes are recorded and feed tool ranking. |
+| **Style profiling** | Measured | `analyze_style` counts indentation, quotes, semicolons, module system, naming case, line width and test framework over the project's real source files; each value reports its own sample size. The coder agent's prompt carries the resulting block when a project path is available (`context.projectPath` or `setProjectPath`). Measurement, not learning. |
 | **File watcher** | Real | Watches directories created after start, idempotent start, clean teardown. |
 | **Local proxy** | Real | Honours scheme/port/query, keeps the caller's model, requires `PROXY_TOKEN`, binds `127.0.0.1`. |
 
@@ -116,21 +120,34 @@ code block was returned (a prose answer can no longer overwrite a file).
 **5. Git without interpolation.** `git` runs through `execFile` with an argv array; revisions
 and branch names can never become a second command.
 
-### What the sandbox does NOT do
+### Sandbox isolation: two modes
 
-The sandbox is **not** a security boundary. Code executed there can still write outside its
-temp directory and reach the network — Node has no built-in namespace isolation. A test
-(`test/sandbox.test.mjs`) asserts this remains true, so the documentation cannot silently
-drift from reality. Treat generated code as untrusted input.
+`normal` (default) is process isolation only. Code executed there **can** write outside its temp
+directory and reach the network — Node has no built-in namespace isolation.
+
+`strict` mode (``DEEP_THINKER_SANDBOX_MODE=strict``) uses the operating system:
 
 ```bash
-# Stronger isolation, if you need it:
-docker run --rm --network none -v "$PWD:/work" -w /work node:22 node script.mjs
+DEEP_THINKER_SANDBOX_MODE=strict node bin/cli.js "run this snippet"
 ```
+
+| Layer | How | Verified on this platform |
+|---|---|---|
+| Filesystem | Node `--permission --allow-fs-read/write=<run dir>` | an escape write returns `ERR_ACCESS_DENIED` |
+| Child process / workers | the same permission model | `child_process` is `ERR_ACCESS_DENIED` |
+| Network | `unshare -n` (fresh network namespace) | an outbound request returns `EAI_AGAIN` |
+
+Honest limits of strict mode: Node permission flags only apply to the Node interpreter. Python,
+PHP and Bash get the network namespace but **not** filesystem denial — `describeIsolation()`
+says so in the result of every run instead of implying otherwise. `unshare -n` needs root;
+without it the report says the network is open.
+
+A test (`test/sandbox.test.mjs`) asserts both the enforced behaviour and the remaining gap, so
+this documentation cannot drift from reality.
 
 ---
 
-## Tools (88)
+## Tools (91)
 
 | Category | Count | Examples |
 |---|---|---|
@@ -139,15 +156,16 @@ docker run --rm --network none -v "$PWD:/work" -w /work node:22 node script.mjs
 | Files | 7 | `read_file`, `write_file`, `search_in_files`, `analyze_directory`, `read_related_files` |
 | Code analysis | 7 | `explain_code`, `find_bugs`, `fix_bugs`, `refactor_code`, `optimize_code`, `find_references` |
 | Testing | 7 | `generate_tests`, `generate_docs`, `create_readme`, `generate_e2e_tests`, `mock_generator` |
-| Git | 6 | `git_history`, `git_diff_explain`, `pr_review`, `generate_commit_message`, `resolve_conflicts` |
+| Git | 7 | `generate_changelog`, `git_history`, `git_diff_explain`, `pr_review`, `generate_commit_message`, `resolve_conflicts` |
 | Project | 6 | `create_project`, `add_dependency`, `architecture_review`, `tech_stack_migration` |
 | Architect | 5 | `design_system`, `analyze_architecture`, `generate_blueprint`, `visualize_architecture` |
 | API | 4 | `openapi_spec`, `api_client_generator`, `graphql_schema`, `api_migration` |
 | Database | 4 | `analyze_query`, `explain_schema`, `suggest_indexes`, `review_migration` |
-| DevOps | 4 | `generate_dockerfile`, `generate_github_actions`, `k8s_manifest`, `terraform_module` |
+| DevOps | 5 | `generate_dockerfile`, `generate_github_actions`, `k8s_manifest`, `terraform_module`, `docker_build_image` |
 | Core / chat | 4 | `deep_think_chat`, `deep_think_code`, `deep_think_verbose`, `auto_detect` |
 | Execution | 3 | `run_in_sandbox`, `execute_command`, `list_allowed_commands` |
 | OpenCode | 3 | `opencode_run`, `opencode_run_with_thinking`, `opencode_go_run` |
+| Style | 1 | `analyze_style` |
 
 From inside the agent, `list_allowed_commands` and `security_capabilities` print the live
 policy and the exact limits of the scanner.
@@ -160,18 +178,18 @@ policy and the exact limits of the scanner.
 ```
 bin/cli.js          interactive CLI, subcommands, provider overrides
 index.js            MCP server + tool dispatcher
-tools/              JSON schemas for every tool        (88 declarations)
-handlers/           tool implementations               (88 implementations)
+tools/              JSON schemas for every tool        (91 declarations)
+handlers/           tool implementations               (91 implementations)
 agents/swarm/       architect, coder, QA and design agents
 decomposer/         task → subtasks (bounded, no recursion)
 orchestrator/       tool orchestration, retries, approvals
 helpers/            env, AI client, path confinement, command guard, JSON repair
 security/           scanner rules, scanner engine, capability statement
 sandbox/            hardened child-process runner
-memory/             TF-IDF vector store, semantic search, SQLite/JSON persistence
+memory/             TF-IDF vector store, semantic search, SQLite/JSON persistence, measured style profile
 learning/           execution statistics that actually feed tool ranking
 watcher/            file watcher + trigger manager
-test/               69 tests (node:test), no network required
+test/               104 tests (node:test), no network required
 ```
 
 ---
@@ -179,7 +197,7 @@ test/               69 tests (node:test), no network required
 ## Testing
 
 ```bash
-npm test              # 69 tests, ~4s, no API key needed
+npm test              # 104 tests, ~4s, no API key needed
 npm run test:parity   # tool schema ↔ handler parity (fails if drift appears)
 npm run test:claims   # every factual claim in this README, checked against the code
 npm run test:memory   # memory / learning / watcher / proxy self-test
@@ -204,6 +222,9 @@ not being flagged, and the guarantee that no handler rejects instead of returnin
 | `DEEP_THINKER_ALLOWED_COMMANDS` | *(empty)* | Extra binaries, comma separated |
 | `DEEP_THINKER_REQUIRE_INDEX` | `0` | Refuse `write_file` until `read_project` has run |
 | `DEEP_THINKER_MAX_DIFF_CHARS` | `60000` | Cap applied before a diff is sent to the model |
+| `DEEP_THINKER_SANDBOX_MODE` | `normal` | `strict` enables OS-level sandbox isolation (filesystem denial + network namespace) where the platform supports it |
+| `DEEP_THINKER_ALLOW_DOCKER` | `0` | Required before `docker_build_image` will actually run `docker build` |
+| `AI_LANG` | `en` | Prose language for answers (`--lang tr`, `config set lang=tr`). Code, identifiers and JSON keys stay unchanged |
 | `PROXY_TOKEN` | *(empty)* | Required before the local proxy will spend your key |
 
 ---
@@ -212,11 +233,15 @@ not being flagged, and the guarantee that no handler rejects instead of returnin
 
 Real, tested constraints — not disclaimers:
 
-- **No semantic embeddings.** Search is TF-IDF over shared/stemmed vocabulary, so a
-  paraphrase with no shared words will not match. Deliberate trade-off: zero cost, zero
-  network, fully offline.
-- **The sandbox is not a jail.** It stops runaway loops and env-secret leakage; it does not
-  stop filesystem or network access from generated code.
+- **Neural embeddings are opt-in.** The default search is TF-IDF over shared/stemmed
+  vocabulary, so a paraphrase with no shared words will not match — zero cost, zero
+  network, fully offline. Real embeddings are available behind `backend: "embedding"`
+  but they require `npm install @huggingface/transformers` and a ~90 MB model download;
+  a clean install intentionally does neither.
+- **The sandbox is only a jail in `strict` mode, and only partly.** In `normal` mode it stops
+  runaway loops and env-secret leakage but not filesystem or network access. In `strict` mode
+  Node code loses the filesystem and the network, while Python/PHP/Bash lose only the network.
+  Every run reports which layers were actually enforced.
 - **The security scanner is heuristic.** It finds patterns, not proofs. A clean run means
   "no pattern matched". It cannot see logic flaws, authorization mistakes or business-rule
   bugs, and it does no taint analysis.
@@ -226,6 +251,10 @@ Real, tested constraints — not disclaimers:
 - **A confident wrong answer is still wrong.** Parsing is tolerant and diffs are capped, but
   review before you commit.
 - **The QA loop is capped at 2 re-audits.** It will not iterate forever on a hard bug.
+- **Style profiling is measurement, not learning.** It counts indentation, quotes, semicolons,
+  module system and naming case over the files it actually reads (up to 400, regex literals are
+  not tokenised, comment syntax is understood for the common languages only). Anything it cannot
+  measure is reported as `null` with the sample size — never guessed.
 
 ---
 

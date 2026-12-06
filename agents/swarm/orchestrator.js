@@ -385,7 +385,11 @@ export class SwarmOrchestrator {
                 stack: blueprint.tech_stack,
                 design: archSummary,
                 uiDesign: this.uiDesign || null,
-                backendDesign: this.backendDesign || null
+                backendDesign: this.backendDesign || null,
+                // Without this the coder never sees the measured project conventions
+                // (memory/style-profile.js) — the style block only renders when a
+                // project path reaches the agent.
+                projectPath: this.projectPath
             })
         ));
 
@@ -414,50 +418,67 @@ export class SwarmOrchestrator {
         }
 
         // === PARALEL: Tüm dosyaları aynı anda yaz ===
-        // BUG FIX: `savePromises.length` was printed as "file(s) created" while saveFile
+        // BUG FIX 1: `savePromises.length` was printed as "file(s) created" while saveFile
         // swallowed every error -> failed writes were reported as success. Count real writes.
-        const perTask = await Promise.all(allParsed.map(async (parsed, index) => {
+        // BUG FIX 2: parallel tasks in one batch routinely return the SAME path (three tasks
+        // -> three writes of selam.js -> "3 file(s) written" for one file). Dedupe must happen
+        // ACROSS the batch, not inside a single task's file list.
+        const perTaskFiles = allParsed.map((parsed, index) => {
             const task = batch[index];
-            const files = this._validateFiles(parsed.files, `coder task "${task?.title || index + 1}"`);
-            if (files.length === 0) {
-                return { task, written: [], failed: [] };
-            }
-            const outcomes = await Promise.all(files.map(file => this.saveFile(file)));
-            const written = [];
-            const failed = [];
-            for (let i = 0; i < outcomes.length; i++) {
-                if (outcomes[i].ok) {
-                    written.push({ ...files[i], path: outcomes[i].path });
-                } else {
-                    failed.push({ fileName: files[i].fileName, error: outcomes[i].error });
-                }
-            }
-            return { task, written, failed };
-        }));
+            return {
+                task,
+                files: this._validateFiles(parsed.files, `coder task "${task?.title || index + 1}"`),
+            };
+        });
 
-        let batchWritten = 0;
-        const batchFailed = [];
-        for (const entry of perTask) {
-            batchWritten += entry.written.length;
-            batchFailed.push(...entry.failed);
-            this.writeStats.attempted += entry.written.length + entry.failed.length;
-            this.writeStats.succeeded += entry.written.length;
-            this.writeStats.failed.push(...entry.failed);
-            // Keep one entry per file name (batched tasks often return the same file):
-            // the last write wins, so the in-memory copy matches what is on disk.
-            for (const file of entry.written) {
-                const existingIndex = allCodeFiles.findIndex(f => f.fileName === file.fileName);
-                if (existingIndex >= 0) allCodeFiles[existingIndex] = file;
-                else allCodeFiles.push(file);
-            }
-
-            // TODO.md: tick only tasks that actually wrote at least one file.
-            if (entry.written.length > 0 && entry.task?.id) {
-                this.completedTaskIds.add(entry.task.id);
-            } else if (entry.task) {
-                this.log(`${this.colors.yellow}⚠️ Task "${entry.task.title}" wrote no file — left unticked.${this.colors.reset}`);
+        // One entry per target path across the whole batch; the last writer wins.
+        const byPath = new Map();
+        let duplicates = 0;
+        for (const { files } of perTaskFiles) {
+            for (const file of files) {
+                const key = file.fileName.replace(/^\.?[\\/]+/, '');
+                if (byPath.has(key)) duplicates++;
+                byPath.set(key, file);
             }
         }
+        const uniqueFiles = [...byPath.values()];
+        if (duplicates > 0) {
+            this.log(
+                `${this.colors.yellow}⚠ ${duplicates} duplicate file target(s) in this batch — writing each path once${this.colors.reset}`
+            );
+        }
+
+        const outcomes = await Promise.all(uniqueFiles.map((file) => this.saveFile(file)));
+        const written = [];
+        const failed = [];
+        for (let i = 0; i < outcomes.length; i++) {
+            if (outcomes[i].ok) written.push({ ...uniqueFiles[i], path: outcomes[i].path });
+            else failed.push({ fileName: uniqueFiles[i].fileName, error: outcomes[i].error });
+        }
+        const writtenNames = new Set(written.map((f) => f.fileName));
+
+        let batchWritten = written.length;
+        const batchFailed = failed;
+        this.writeStats.attempted += uniqueFiles.length;
+        this.writeStats.succeeded += written.length;
+        this.writeStats.failed.push(...failed);
+
+        for (const file of written) {
+            const existingIndex = allCodeFiles.findIndex(f => f.fileName === file.fileName);
+            if (existingIndex >= 0) allCodeFiles[existingIndex] = file;
+            else allCodeFiles.push(file);
+        }
+
+        for (const { task, files } of perTaskFiles) {
+            // TODO.md: tick only tasks whose own files actually landed on disk.
+            const taskWrote = files.some((f) => writtenNames.has(f.fileName));
+            if (taskWrote && task?.id) {
+                this.completedTaskIds.add(task.id);
+            } else if (task) {
+                this.log(`${this.colors.yellow}⚠️ Task "${task.title}" wrote no file — left unticked.${this.colors.reset}`);
+            }
+        }
+
 
         // TODO.md'yi batch sonunda bir kere güncelle (her task'ta değil)
         await this.updateTodoFile();

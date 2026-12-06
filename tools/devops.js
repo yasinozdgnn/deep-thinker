@@ -40,6 +40,19 @@ export const devopsTools = [
     },
   },
   {
+    name: "docker_build_image",
+    description:
+      "Run `docker build` for a project. DISABLED by default: it only executes when the DEEP_THINKER_ALLOW_DOCKER=1 environment flag is set.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectPath: { type: "string", description: "Project root path containing the Dockerfile" },
+        tag: { type: "string", description: "Image tag, e.g. my-app:latest (optional; default: <directory name>:latest)" },
+      },
+      required: ["projectPath"],
+    },
+  },
+  {
     name: "terraform_module",
     description: "Generate Terraform modules for infrastructure.",
     inputSchema: {

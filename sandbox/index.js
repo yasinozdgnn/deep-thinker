@@ -1,8 +1,43 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import os from 'node:os';
 import { generateUUID } from '../config.js';
+
+/** What this platform can actually enforce. Detected once, cached. */
+let cachedIsolation = null;
+
+export function detectIsolation() {
+  if (cachedIsolation) return cachedIsolation;
+
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  const permissionModel = major > 20 || (major === 20 && minor >= 13);
+
+  let networkNamespace = false;
+  let unsharePath = null;
+  if (process.platform === 'linux') {
+    try {
+      const which = spawnSync('which', ['unshare'], { encoding: 'utf-8' });
+      unsharePath = (which.stdout || '').trim() || null;
+      if (unsharePath && typeof process.getuid === 'function' && process.getuid() === 0) {
+        // Prove it rather than assume it: run a trivial command inside a fresh netns.
+        const probe = spawnSync(unsharePath, ['-n', 'true'], { timeout: 5000 });
+        networkNamespace = probe.status === 0;
+      }
+    } catch {
+      networkNamespace = false;
+    }
+  }
+
+  cachedIsolation = {
+    permissionModel,
+    networkNamespace,
+    unsharePath,
+    nodeVersion: process.version,
+    platform: process.platform,
+  };
+  return cachedIsolation;
+}
 
 /**
  * Execution sandbox.
@@ -16,18 +51,21 @@ import { generateUUID } from '../config.js';
  *  - the parent environment is NOT inherited (no API keys leak into generated code),
  *  - output is capped and the truncation is visible in the result.
  *
- * What it does NOT guarantee: filesystem or network isolation. Node has no built-in
- * namespace isolation; that needs a container or `--experimental-permission`. The
- * class says so out loud instead of pretending.
+ * What it does NOT guarantee in `normal` mode: filesystem or network isolation.
+ *
+ * `strict` mode (DEEP_THINKER_SANDBOX_MODE=strict) adds real OS isolation where the platform
+ * supports it, and `describeIsolation()` reports exactly what is active.
  */
 export class SandboxManager {
   constructor(config = {}) {
+    const envMode = String(process.env.DEEP_THINKER_SANDBOX_MODE || '').toLowerCase();
     this.config = {
       timeout: 5000,
       maxBuffer: 1024 * 1024,
       killGraceMs: 1000,
       tempDir: path.join(os.tmpdir(), 'deep-thinker-sandbox'),
       inheritEnv: false,
+      mode: envMode === 'strict' ? 'strict' : 'normal',
       ...config,
     };
   }
@@ -65,6 +103,62 @@ export class SandboxManager {
     return removed;
   }
 
+  /**
+   * Human-readable statement of what this run is actually enforcing.
+   * Reported to the caller so nothing can claim isolation it does not have.
+   */
+  describeIsolation(language = 'javascript') {
+    const caps = detectIsolation();
+    if (this.config.mode !== 'strict') {
+      return {
+        mode: 'normal',
+        filesystem: 'not isolated (temp directory only)',
+        childProcess: 'allowed',
+        network: 'open',
+        note: 'Set DEEP_THINKER_SANDBOX_MODE=strict for OS-level isolation.',
+      };
+    }
+
+    const isNode = ['javascript', 'js', 'node', 'mjs'].includes(String(language).toLowerCase());
+    return {
+      mode: 'strict',
+      filesystem:
+        isNode && caps.permissionModel ? 'denied outside the run directory' : `not enforced for ${language}`,
+      childProcess: isNode && caps.permissionModel ? 'blocked' : `not enforced for ${language}`,
+      network: caps.networkNamespace ? 'blocked (fresh network namespace)' : 'open (unshare unavailable or not root)',
+      note:
+        !isNode && caps.permissionModel
+          ? 'Node permission flags do not apply to this interpreter; only the network namespace applies.'
+          : null,
+    };
+  }
+
+  /** Build the argv for a run, applying strict-mode isolation when it is enforceable. */
+  buildCommand(command, args, workDir) {
+    if (this.config.mode !== 'strict') return { command, args, networkIsolated: false };
+
+    const caps = detectIsolation();
+    let finalCommand = command;
+    let finalArgs = [...args];
+    let networkIsolated = false;
+
+    // 1. Node filesystem + child_process permission model.
+    const base = path.basename(finalCommand);
+    const isNode = base === 'node' || base === 'node.exe';
+    if (isNode && caps.permissionModel) {
+      finalArgs = ['--permission', `--allow-fs-read=${workDir}`, `--allow-fs-write=${workDir}`, ...finalArgs];
+    }
+
+    // 2. Network namespace (works for any interpreter).
+    if (caps.networkNamespace && caps.unsharePath) {
+      finalArgs = ['-n', '--', finalCommand, ...finalArgs];
+      finalCommand = caps.unsharePath;
+      networkIsolated = true;
+    }
+
+    return { command: finalCommand, args: finalArgs, networkIsolated };
+  }
+
   async execute(code, language = 'javascript', dependencies = []) {
     if (typeof code !== 'string' || code.trim() === '') {
       return { success: false, error: 'No code provided', stdout: '', stderr: '', executionTime: 0 };
@@ -83,7 +177,9 @@ export class SandboxManager {
         this.log(`dependencies requested (${dependencies.join(', ')}) — not installed; sandbox has no package manager access`);
       }
 
-      return await this.runProcess(command, [...args, filePath], workDir);
+      const built = this.buildCommand(command, [...args, filePath], workDir);
+      const result = await this.runProcess(built.command, built.args, workDir);
+      return { ...result, isolation: this.describeIsolation(language) };
     } catch (error) {
       return {
         success: false,
@@ -91,6 +187,7 @@ export class SandboxManager {
         stdout: '',
         stderr: error.message,
         executionTime: 0,
+        isolation: this.describeIsolation(language),
       };
     } finally {
       try {
@@ -101,7 +198,7 @@ export class SandboxManager {
     }
   }
 
-  async executeCommand(command, args = [], workspaceDir) {
+  async executeCommand(command, args = [], workspaceDir, language = 'bash') {
     if (!command || typeof command !== 'string') {
       throw new Error('executeCommand requires a command');
     }
@@ -111,7 +208,9 @@ export class SandboxManager {
       throw new Error(`Workspace directory does not exist: ${workspaceDir}`);
     }
     this.log(`executing ${command} ${args.join(' ')}`);
-    return await this.runProcess(command, args, workspaceDir);
+    const built = this.buildCommand(command, args, workspaceDir);
+    const result = await this.runProcess(built.command, built.args, workspaceDir);
+    return { ...result, isolation: this.describeIsolation(language) };
   }
 
   getLanguageConfig(language) {

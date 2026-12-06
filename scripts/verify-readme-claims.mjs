@@ -44,7 +44,7 @@ check(
 // Only inspect strings that look like a tool name (snake_case, and referenced in the
 // README as a tool). Non-tool snake_case strings such as an env placeholder are skipped.
 const NON_TOOL_IDENTIFIERS = new Set([
-  'your_key_here', 'read_project', 'write_file', 'tsconfig', 'package-lock',
+  'your_key_here', 'read_project', 'write_file', 'tsconfig', 'package-lock', 'child_process', 'module_exports', 'node_https',
   'deep_think_chat', 'node_modules', 'unknown', 'content', 'json', 'text',
 ]);
 const mentioned = [...new Set([...readme.matchAll(/`([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`/g)].map((m) => m[1]))];

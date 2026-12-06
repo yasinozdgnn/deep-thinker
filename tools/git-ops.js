@@ -55,6 +55,21 @@ export const gitOpsTools = [
     },
   },
   {
+    name: "generate_changelog",
+    description:
+      "Build a changelog from real git history between two refs, grouped by conventional-commit type (feat, fix, refactor, perf, docs, test, chore; everything else lands in Changes).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoPath: { type: "string", description: "Git repository path" },
+        from: { type: "string", description: "Start ref, exclusive (default: last tag, else HEAD~20)" },
+        to: { type: "string", description: "End ref (default: HEAD)" },
+        maxCommits: { type: "number", description: "Maximum commits to read (default: 200, max: 1000)" },
+      },
+      required: ["repoPath"],
+    },
+  },
+  {
     name: "git_history",
     description: "Analyze commit history and detect patterns.",
     inputSchema: {

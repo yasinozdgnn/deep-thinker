@@ -35,10 +35,13 @@ function summaryOf(doc) {
 export const memoryHandlers = {
   index_codebase: async (args = {}) => {
     const projectPath = getWorkspaceRoot(args.projectPath);
+    // 'tfidf' is the offline default; 'embedding' is the opt-in neural backend
+    // (~90 MB model download, requires the optional @huggingface/transformers).
+    const backend = args.backend === 'embedding' ? 'embedding' : 'tfidf';
 
     let result;
     try {
-      const indexer = new CodeIndexer(projectPath);
+      const indexer = new CodeIndexer(projectPath, { backend });
       result = await indexer.index();
     } catch (error) {
       if (error.code === 'ENOENT') {
@@ -54,14 +57,19 @@ export const memoryHandlers = {
       return fail(`❌ Indexing ${projectPath} returned no usable result (got ${JSON.stringify(result)?.slice(0, 200)}).`);
     }
 
+    const kinds = result.vectorKinds || {};
     return ok(
-      `🧠 **Local Index Update (TF-IDF vectors)**\n\n` +
+      `🧠 **Local Index Update**\n\n` +
         `Project: ${projectPath}\n` +
         `Scanned: ${result.total} files\n` +
         `Updated/Indexed: ${result.updated} files\n` +
         `Unchanged (hash match): ${result.unchanged ?? 'n/a'}\n` +
         `Docs in index: ${result.indexedDocs ?? 'n/a'}\n` +
+        `Backend requested: ${result.backendRequested || backend}\n` +
         `Backend: ${result.backend || 'local-tf-idf-bag-of-words'}\n` +
+        (result.embeddingModel ? `Embedding model: ${result.embeddingModel} (${result.embeddingDim}-d, local ONNX)\n` : '') +
+        (kinds && (kinds.tfidf || kinds.embedding) ? `Vectors: ${kinds.embedding || 0} neural, ${kinds.tfidf || 0} tf-idf\n` : '') +
+        (result.note ? `Note: ${result.note}\n` : '') +
         `Memory File: ${path.join(projectPath, '.deep-thinker-memory.json')}`
     );
   },
@@ -73,6 +81,7 @@ export const memoryHandlers = {
     }
 
     const projectPath = getWorkspaceRoot(args.projectPath);
+    const backend = args.backend === 'embedding' ? 'embedding' : 'tfidf';
     const searcher = new SemanticSearch(projectPath, {
       indexPath: args.indexPath || path.join(projectPath, DEFAULT_INDEX_FILE),
       // The LLM is only ever an OPT-IN second stage over the cosine candidates.
@@ -86,7 +95,8 @@ export const memoryHandlers = {
       result = await searcher.search(args.query, {
         k: limit,
         minScore: typeof args.minScore === 'number' ? args.minScore : 0.01,
-        rerank: args.rerank === true
+        rerank: args.rerank === true,
+        backend
       });
     } catch (error) {
       return fail(`❌ Search over the index failed: ${error.message}`);
@@ -100,11 +110,21 @@ export const memoryHandlers = {
     }
 
     const hits = result.results || [];
+    const backendBlock =
+      `Backend: ${result.backend}\n` +
+      (result.embedding
+        ? `Embedding model: ${result.embedding.model} (${result.embedding.dim}-d, local ONNX — no API call)\n`
+        : '') +
+      (result.note ? `Backend note: ${result.note}\n` : '');
 
     if (hits.length === 0) {
+      const reason = result.mismatch
+        ? `Nothing was ranked: this query and the index use different vector kinds (${result.totalDocs} documents indexed), and cross-backend scores would be meaningless.`
+        : `No document in ${projectPath} matched "${args.query}" (${result.totalDocs} documents indexed).`;
       return ok(
-        `🔍 No document in ${projectPath} matched "${args.query}" (${result.totalDocs} documents indexed). ` +
-          `No model call was made — this is the actual cosine-similarity result.`
+        `🔍 ${reason} ` +
+          `No LLM call was made — this is the actual cosine-similarity result.\n` +
+          `${backendBlock}`
       );
     }
 
@@ -121,7 +141,7 @@ export const memoryHandlers = {
     let explanation = '';
     try {
       explanation = await callAI(
-        `A tf-idf search for "${query}" returned these files:
+        `A local ${result.backend} search for "${query}" returned these files:
 ${hits.map((h) => `- ${h.id} (score ${(h.score * 100).toFixed(1)}%): ${summaryOf(h) || '(no summary)'}`).join('\n')}
 
 For a developer, say in at most 5 lines which of these to open first and why. Do not invent files that are not listed.`
@@ -133,7 +153,7 @@ For a developer, say in at most 5 lines which of these to open first and why. Do
     return ok(
       `🔍 **Semantic Search Results**\n` +
         `Query: "${query}"\n` +
-        `Ranking: ${result.backend}\n` +
+        `${backendBlock}` +
         `Indexed documents: ${result.totalDocs} · returned: ${hits.length}\n` +
         `${result.rerank ? `LLM rerank (opt-in): ${result.rerank.ok ? 'applied' : `not applied — ${result.rerank.reason}`}` : 'LLM rerank: off (local cosine only)'}\n\n` +
         `${listing}\n\n${explanation}`

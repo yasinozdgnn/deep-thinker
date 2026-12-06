@@ -12,6 +12,9 @@ import {
   getProvider,
   getProviderKey,
   getModel,
+  getLanguage,
+  describeLanguage,
+  normalizeLanguage,
   listProviderStatus,
   normalizeProvider,
   PROVIDERS,
@@ -252,6 +255,9 @@ function showHelp() {
 
     ${c.cyan}--provider <id>${c.reset}             Provider'ı geçici değiştir
     ${c.cyan}--model <name>${c.reset}              Model'i geçici değiştir
+    ${c.cyan}--lang <code>${c.reset}               Answer prose in this language (en, tr, de, ...)
+                           ${c.dim}Code, identifiers and JSON keys stay unchanged.${c.reset}
+                           ${c.dim}Persist it with: config set lang=tr${c.reset}
                            ${c.dim}Geçici override sadece bu çalıştırma içindir.${c.reset}
                            ${c.dim}Kalıcı yapmak için: config set provider=...${c.reset}
 
@@ -310,6 +316,7 @@ function showStatus() {
   const rows = [
     ['Provider', provider],
     ['Model', model],
+    ['Language', describeLanguage(getLanguage())],
     ['API key', active?.keyStatus === 'missing' ? '✗ missing' : `✓ ${active?.keyStatus ?? 'unknown'}`],
     ['Base URL', active?.baseUrl || '—'],
     ['Env file', fs.existsSync(ENV_PATH) ? ENV_PATH : '— (not created yet)'],
@@ -348,7 +355,7 @@ function handleConfig(args) {
   const sub = args[0];
   if (!sub || sub === 'list') {
     const env = readEnvMap();
-    const keys = ['AI_PROVIDER', 'ZEN_MODEL', 'GO_MODEL', 'OPENROUTER_MODEL', 'GEMINI_MODEL', 'AI_MAX_TOKENS', 'PROXY_PORT', 'OPENCODE_PATH', 'ZEN_API_KEY', 'GO_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY'];
+    const keys = ['AI_PROVIDER', 'AI_LANG', 'ZEN_MODEL', 'GO_MODEL', 'OPENROUTER_MODEL', 'GEMINI_MODEL', 'AI_MAX_TOKENS', 'PROXY_PORT', 'OPENCODE_PATH', 'ZEN_API_KEY', 'GO_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY'];
     console.log(`\n  ${c.bold}${c.g1}⚙️  Config${c.reset}  ${c.dim}(${ENV_PATH})${c.reset}\n`);
     let shown = 0;
     for (const key of keys) {
@@ -385,6 +392,7 @@ function handleConfig(args) {
       console.log(`  ${c.red}✗ Usage: config set <KEY>=<value>${c.reset}`);
       console.log(`  ${c.dim}  e.g. config set provider=go${c.reset}`);
       console.log(`  ${c.dim}  e.g. config set model=deepseek-v4.1-flash${c.reset}`);
+      console.log(`  ${c.dim}  e.g. config set lang=tr${c.reset}`);
       console.log(`  ${c.dim}  e.g. config set GO_API_KEY=...${c.reset}`);
       return;
     }
@@ -399,6 +407,15 @@ function handleConfig(args) {
     } else if (key === 'MODEL') {
       const provider = normalizeProvider(args[2] || getProvider());
       key = { go: 'GO_MODEL', zen: 'ZEN_MODEL', openrouter: 'OPENROUTER_MODEL', gemini: 'GEMINI_MODEL' }[provider] || 'GO_MODEL';
+    } else if (key === 'LANG' || key === 'LANGUAGE') {
+      // Persisted as AI_LANG; only the prose language changes, never code or JSON keys.
+      key = 'AI_LANG';
+      const requested = value.trim().toLowerCase().split(/[-_]/)[0];
+      if (!/^[a-z]{2,3}$/.test(requested)) {
+        console.log(`  ${c.red}✗ Unsupported language code "${value}". Use an ISO 639-1 code such as en, tr, de.${c.reset}`);
+        return;
+      }
+      value = normalizeLanguage(requested);
     }
 
     setEnvVar(key, value);
@@ -423,10 +440,11 @@ async function askQuestion(query, options = {}) {
     return;
   }
 
-  // Geçici provider/model override
+  // Temporary provider/model override
   const origProvider = process.env.AI_PROVIDER;
   const origZenModel = process.env.ZEN_MODEL;
   const origORModel = process.env.OPENROUTER_MODEL;
+  if (options.lang) process.env.AI_LANG = normalizeLanguage(options.lang);
   if (options.provider) process.env.AI_PROVIDER = options.provider;
   if (options.model) {
     const prov = options.provider || origProvider || 'zen';
@@ -571,6 +589,7 @@ async function main() {
 
   let providerOverride = null;
   let modelOverride = null;
+  let languageOverride = null;
   let positionalArgs = [];
   let i = 0;
 
@@ -587,15 +606,29 @@ async function main() {
     } else if (arg === '--provider') {
       providerOverride = args[++i];
       if (!providerOverride) {
-        console.error(`${c.red}✗ --provider <name> gerekli${c.reset}`);
+        console.error(`${c.red}✗ --provider <name> required${c.reset}`);
         process.exit(1);
       }
     } else if (arg === '--model') {
       modelOverride = args[++i];
       if (!modelOverride) {
-        console.error(`${c.red}✗ --model <name> gerekli${c.reset}`);
+        console.error(`${c.red}✗ --model <name> required${c.reset}`);
         process.exit(1);
       }
+    } else if (arg === '--lang') {
+      const requested = args[++i];
+      if (!requested) {
+        console.error(`${c.red}✗ --lang <code> required (e.g. en, tr, de)${c.reset}`);
+        process.exit(1);
+      }
+      // Same validation as `config set lang=...`: a real 2-3 letter code or nothing.
+      if (!/^[a-z]{2,3}$/i.test(String(requested).trim().split(/[-_]/)[0])) {
+        console.error(`${c.red}✗ Unsupported language code "${requested}". Use an ISO 639-1 code such as en, tr, de.${c.reset}`);
+        process.exit(1);
+      }
+      languageOverride = normalizeLanguage(requested);
+      // Temporary override for THIS process only; persisted value lives in .env as AI_LANG.
+      process.env.AI_LANG = languageOverride;
     } else {
       positionalArgs.push(arg);
     }
@@ -642,6 +675,7 @@ async function main() {
   await askQuestion(cmd || positionalArgs.join(' '), {
     provider: providerOverride,
     model: modelOverride,
+    lang: languageOverride,
   });
 }
 

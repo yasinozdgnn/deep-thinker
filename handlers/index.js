@@ -16,6 +16,7 @@ import { testingHandlers } from './testing.js';
 import { databaseHandlers } from './database.js';
 import { devopsHandlers } from './devops.js';
 import { advisoryHandlers } from './advisory.js';
+import { styleHandlers } from './style.js';
 
 export const handlers = {
   ...coreHandlers,
@@ -36,6 +37,7 @@ export const handlers = {
   ...databaseHandlers,
   ...devopsHandlers,
   ...advisoryHandlers,
+  ...styleHandlers,
 };
 
 export {
@@ -57,4 +59,5 @@ export {
   databaseHandlers,
   devopsHandlers,
   advisoryHandlers,
+  styleHandlers,
 };

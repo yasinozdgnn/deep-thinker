@@ -101,3 +101,54 @@ test('empty code is refused', async () => {
   const result = await sandbox.execute('   ', 'javascript');
   assert.equal(result.success, false);
 });
+
+test('strict mode denies a filesystem escape (verified, not assumed)', async () => {
+  const previous = process.env.DEEP_THINKER_SANDBOX_MODE;
+  process.env.DEEP_THINKER_SANDBOX_MODE = 'strict';
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const probe = path.join(os.tmpdir(), `dt-strict-escape-${Date.now()}.txt`);
+
+  try {
+    const { SandboxManager: StrictSandbox, detectIsolation } = await import('../sandbox/index.js');
+    const caps = detectIsolation();
+    if (!caps.permissionModel) {
+      // Older Node: the platform cannot enforce it, and the code must say so.
+      const sandbox = new StrictSandbox();
+      assert.equal(sandbox.describeIsolation('javascript').filesystem, 'not enforced for javascript');
+      return;
+    }
+
+    const sandbox = new StrictSandbox();
+    const report = sandbox.describeIsolation('javascript');
+    assert.equal(report.mode, 'strict');
+    assert.match(report.filesystem, /denied outside the run directory/);
+    assert.match(report.childProcess, /blocked/);
+
+    await sandbox.execute(
+      `const fs = await import("node:fs"); fs.writeFileSync(${JSON.stringify(probe)}, "escaped");`,
+      'javascript'
+    );
+    const escaped = fs.existsSync(probe);
+    if (escaped) fs.unlinkSync(probe);
+    assert.equal(escaped, false, 'strict mode must deny writes outside the run directory');
+  } finally {
+    if (previous === undefined) delete process.env.DEEP_THINKER_SANDBOX_MODE;
+    else process.env.DEEP_THINKER_SANDBOX_MODE = previous;
+  }
+});
+
+test('strict mode reports honestly for a non-Node interpreter', async () => {
+  const previous = process.env.DEEP_THINKER_SANDBOX_MODE;
+  process.env.DEEP_THINKER_SANDBOX_MODE = 'strict';
+  try {
+    const { SandboxManager: StrictSandbox } = await import('../sandbox/index.js');
+    const report = new StrictSandbox().describeIsolation('python');
+    // Node's permission flags cannot restrain another interpreter; the report must say so.
+    assert.match(report.filesystem, /not enforced for python/);
+  } finally {
+    if (previous === undefined) delete process.env.DEEP_THINKER_SANDBOX_MODE;
+    else process.env.DEEP_THINKER_SANDBOX_MODE = previous;
+  }
+});

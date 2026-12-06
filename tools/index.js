@@ -12,6 +12,7 @@ import { agentTools } from './agent.js';
 import { executionTools } from './execution.js';
 import { architectTools } from './architect.js';
 import { opencodeTools } from './opencode.js';
+import { styleTools } from './style.js';
 
 const swarmTools = [
   {
@@ -37,20 +38,25 @@ const swarmTools = [
 const memoryTools = [
   {
     name: "index_codebase",
-    description: "Scan the project and build a semantic memory index (summaries + tags) for the codebase. Run this periodically or after major changes.",
+    description: "Scan the project and build a memory index (summaries + tags + vectors) for the codebase. Run this periodically or after major changes. Default backend is offline TF-IDF; backend 'embedding' uses opt-in neural embeddings (requires npm install @huggingface/transformers and a ~90MB model download).",
     inputSchema: {
       type: "object",
       properties: {
         projectPath: {
           type: "string",
           description: "Root path of the project (optional)"
+        },
+        backend: {
+          type: "string",
+          enum: ["tfidf", "embedding"],
+          description: "Vector backend: 'tfidf' (default, offline, no dependencies) or 'embedding' (opt-in neural embeddings; needs the optional @huggingface/transformers package, ~90MB model on first use). Falls back to TF-IDF with a note if unavailable."
         }
       }
     }
   },
   {
     name: "semantic_search",
-    description: "Search the indexed codebase with a natural-language query (e.g., 'find the authentication logic'). Uses tf-idf cosine similarity over the memory index.",
+    description: "Search the indexed codebase with a natural-language query (e.g., 'find the authentication logic'). Default ranking is tf-idf cosine similarity over the memory index; pass backend 'embedding' for opt-in neural-embedding ranking (requires the optional @huggingface/transformers package). The response always states which backend actually ran.",
     inputSchema: {
       type: "object",
       properties: {
@@ -65,6 +71,11 @@ const memoryTools = [
         limit: {
           type: "number",
           description: "Maximum number of documents to return (default: 10, max: 30)"
+        },
+        backend: {
+          type: "string",
+          enum: ["tfidf", "embedding"],
+          description: "Ranking backend: 'tfidf' (default, offline bag-of-words cosine) or 'embedding' (opt-in real neural embeddings; needs the optional @huggingface/transformers package and a ~90MB model download, falls back to TF-IDF with a note if unavailable)."
         }
       },
       required: ["query"]
@@ -121,7 +132,8 @@ export const tools = [
   ...memoryTools,
   ...watcherTools,
   ...architectTools,
-  ...opencodeTools
+  ...opencodeTools,
+  ...styleTools
 ];
 
 export {
@@ -141,5 +153,6 @@ export {
   memoryTools,
   watcherTools,
   architectTools,
-  opencodeTools
+  opencodeTools,
+  styleTools
 };

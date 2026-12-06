@@ -1,18 +1,31 @@
 /**
- * CodeIndexer — walks a project and feeds file text into the local TF-IDF
- * vector store (`SimpleVectorStore`). No API call is required to index; the
- * optional AI summary is opt-in because a network outage must not make the
- * index unusable (that was the old behaviour: one failed call per file).
+ * CodeIndexer — walks a project and feeds file text into the local vector
+ * store (`SimpleVectorStore`). No API call is required to index; the optional
+ * AI summary is opt-in because a network outage must not make the index
+ * unusable (that was the old behaviour: one failed call per file).
+ *
+ * TWO BACKENDS, ONE DEFAULT
+ * -------------------------
+ *   - `backend: 'tfidf'` (DEFAULT): offline TF-IDF vectors. No package, no
+ *     model, no network. This is what a clean checkout gives you.
+ *   - `backend: 'embedding'` (OPT-IN): real neural vectors from
+ *     `memory/embeddings.js` (Xenova/all-MiniLM-L6-v2, 384 dims, local ONNX).
+ *     Requires `npm install @huggingface/transformers` and downloads ~90 MB of
+ *     weights once. If the package is missing, indexing still succeeds with
+ *     TF-IDF and the result says so instead of pretending.
  *
  * What is stored per file: id (relative path), content_hash, extension,
  * summary (opt-in AI, otherwise first non-empty comment/line), tags, and the
- * truncated body text that the TF-IDF vector is built from.
+ * truncated body text the vectors are built from (plus the dense vector when
+ * the embedding backend is used).
  */
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { SimpleVectorStore } from './SimpleVectorStore.js';
+import { SimpleVectorStore, composeText } from './SimpleVectorStore.js';
+import { isAvailable, embedBatch, describe as describeEmbeddings } from './embeddings.js';
 import { DEFAULT_INDEX_FILE } from './semantic-search.js';
+
 
 const DEFAULT_IGNORED_DIRS = new Set([
   'node_modules', '.git', '.hg', '.svn', 'dist', 'build', 'coverage',
@@ -35,6 +48,8 @@ export class CodeIndexer {
       maxDepth: 25,                   // symlink-cycle safety net
       maxFiles: 5000,
       useAI: false,                   // opt-in: AI summaries per file
+      backend: 'tfidf',               // 'tfidf' (default, offline) | 'embedding' (opt-in, ~90 MB model)
+      embedBatchSize: 16,             // files per embedding call when backend === 'embedding'
       ...options
     };
     this.ignoredDirs = new Set([...DEFAULT_IGNORED_DIRS, ...(options.ignoredDirs || [])]);
@@ -53,11 +68,26 @@ export class CodeIndexer {
     await this.store.load();
     this.scanErrors = [];
 
+    const backendRequested = this.options.backend === 'embedding' ? 'embedding' : 'tfidf';
+    let backendNote = null;
+    let embedder = null;
+
+    if (backendRequested === 'embedding') {
+      if (!isAvailable()) {
+        backendNote =
+          'backend "embedding" was requested but the optional package "@huggingface/transformers" is not ' +
+          'installed (npm install @huggingface/transformers — ~90 MB model on first use); indexed with TF-IDF';
+      } else {
+        embedder = { model: describeEmbeddings().model };
+      }
+    }
+
     const files = await this.scanDir(this.projectPath);
     let updated = 0;
     let unchanged = 0;
     let skipped = 0;
     const errors = [];
+    /** Docs queued for upsert (flush once at the end — the store serialises writes). */
     const pending = [];
 
     console.log(`[Indexer] Found ${files.length} candidate files.`);
@@ -88,8 +118,11 @@ export class CodeIndexer {
         const hash = this.store.calculateHash(raw);
         const relativePath = path.relative(this.projectPath, file) || path.basename(file);
 
+        // Unchanged means: same bytes AND already stored in the vector kind we
+        // are being asked for. Switching backend re-vectorises the file.
+        const desiredKind = embedder ? 'embedding' : 'tfidf';
         const existing = this.store.get(relativePath);
-        if (existing && existing.content_hash === hash) {
+        if (existing && existing.content_hash === hash && existing.vector_kind === desiredKind) {
           unchanged++;
           continue;
         }
@@ -97,16 +130,14 @@ export class CodeIndexer {
         console.log(`[Indexer] Indexing: ${relativePath}...`);
         const meta = await this.describeFile(relativePath, content);
 
-        // Batch in memory, flush once at the end (the store serialises writes).
-        await this.store.upsert({
+        pending.push({
           id: relativePath,
           content_hash: hash,
           summary: meta.summary,
           tags: meta.tags,
           text: content,
           extension: path.extname(relativePath)
-        }, { save: false });
-        pending.push(relativePath);
+        });
         updated++;
       } catch (err) {
         errors.push({ file: path.relative(this.projectPath, file), error: err.message });
@@ -114,10 +145,56 @@ export class CodeIndexer {
       }
     }
 
+    // ── optional neural embeddings, in batches, never fatal ─────
+    let embeddingDim = null;
+    if (embedder && pending.length > 0) {
+      const vectors = new Map();
+      const size = Math.max(1, Number(this.options.embedBatchSize) || 16);
+      try {
+        for (let i = 0; i < pending.length; i += size) {
+          const chunk = pending.slice(i, i + size);
+          const textsForChunk = chunk.map((doc) => composeText(doc));
+          const embedded = await embedBatch(textsForChunk);
+          for (let j = 0; j < chunk.length; j++) {
+            vectors.set(chunk[j].id, embedded[j]);
+            embeddingDim = embedded[j].length;
+          }
+          console.log(`[Indexer] Embedded ${Math.min(i + size, pending.length)}/${pending.length} files.`);
+        }
+      } catch (err) {
+        // A failed model download must not destroy the index: fall back to
+        // TF-IDF for everything in this run and report it.
+        embedder = null;
+        backendNote = `neural embeddings failed (${err.message}); this run indexed with TF-IDF instead`;
+        vectors.clear();
+      }
+      for (const doc of pending) {
+        const vector = vectors.get(doc.id);
+        if (vector) doc.embedding = vector;
+      }
+    }
+
+    for (const doc of pending) {
+      try {
+        await this.store.upsert(doc, { save: false });
+      } catch (err) {
+        errors.push({ file: doc.id, error: err.message });
+        console.error(`[Indexer] Failed to store ${doc.id}: ${err.message}`);
+      }
+    }
+
     if (pending.length > 0) {
       await this.store.save();
     }
 
+    const kinds = this.store.vectorKinds();
+    const modelName = embedder?.model || describeEmbeddings().model;
+    const dim = embeddingDim || describeEmbeddings().dim;
+    const backendLabel = kinds.embedding === 0
+      ? 'local-tf-idf-bag-of-words'
+      : (kinds.tfidf === 0
+        ? `neural-embeddings (${modelName}, ${dim}-d, local ONNX)`
+        : `mixed (${kinds.embedding} neural + ${kinds.tfidf} tf-idf docs)`);
     return {
       total: files.length,
       updated,
@@ -127,7 +204,12 @@ export class CodeIndexer {
       scanErrors: this.scanErrors,
       indexedDocs: this.store.size(),
       storePath: this.storePath,
-      backend: 'local-tf-idf-bag-of-words'
+      backendRequested,
+      backend: backendLabel,
+      embeddingModel: kinds.embedding > 0 ? modelName : null,
+      embeddingDim: kinds.embedding > 0 ? dim : null,
+      vectorKinds: kinds,
+      note: backendNote
     };
   }
 

@@ -163,6 +163,55 @@ export function getMaxTokens() {
 }
 
 
+/**
+ * Language of the PROSE the model answers in.
+ *
+ * Only prose is affected: code, identifiers, file paths, commands and JSON keys always stay
+ * as written (see withLanguageInstruction in ai-client.js). Structured JSON calls opt out
+ * entirely, so a translated question can never break a parser that expects English keys.
+ */
+export const DEFAULT_LANGUAGE = 'en';
+
+export const LANGUAGE_NAMES = {
+  en: 'English',
+  tr: 'Turkish',
+  de: 'German',
+  fr: 'French',
+  es: 'Spanish',
+  it: 'Italian',
+  pt: 'Portuguese',
+  nl: 'Dutch',
+  pl: 'Polish',
+  ru: 'Russian',
+  uk: 'Ukrainian',
+  ar: 'Arabic',
+  fa: 'Persian',
+  hi: 'Hindi',
+  ja: 'Japanese',
+  ko: 'Korean',
+  zh: 'Chinese',
+};
+
+/** Normalise "TR", "tr-TR", "tr_TR" to "tr". Empty/garbage falls back to the default. */
+export function normalizeLanguage(value) {
+  const raw = String(value || '').trim().toLowerCase();
+  if (!raw) return DEFAULT_LANGUAGE;
+  const code = raw.split(/[-_]/)[0];
+  return /^[a-z]{2,3}$/.test(code) ? code : DEFAULT_LANGUAGE;
+}
+
+/** Active answer language (AI_LANG, default "en"). */
+export function getLanguage() {
+  loadEnv();
+  return normalizeLanguage(process.env.AI_LANG);
+}
+
+/** Human-readable label, e.g. "Turkish (tr)". */
+export function describeLanguage(language = getLanguage()) {
+  const code = normalizeLanguage(language);
+  return LANGUAGE_NAMES[code] ? `${LANGUAGE_NAMES[code]} (${code})` : code;
+}
+
 /** Safe diagnostic string — never exposes the key itself. */
 export function describeKey(provider = getProvider()) {
   const key = getProviderKey(provider);

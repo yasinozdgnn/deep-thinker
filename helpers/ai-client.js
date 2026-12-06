@@ -16,8 +16,12 @@ import {
   getProviderKey,
   getModel,
   getMaxTokens,
+  getLanguage,
+  normalizeLanguage,
   loadEnv,
   normalizeProvider,
+  DEFAULT_LANGUAGE,
+  LANGUAGE_NAMES,
   PROVIDERS,
 } from './env.js';
 import { callGoRaw, callGoStreaming, readSseStream } from './providers/go.js';
@@ -29,6 +33,49 @@ function normalizeOptions(optionsOrBoolean) {
   if (typeof optionsOrBoolean === 'boolean') return { useSystemPrompt: optionsOrBoolean };
   return optionsOrBoolean || {};
 }
+
+/**
+ * One instruction line appended to the system prompt when a non-English language is active.
+ *
+ * It is deliberately narrow: only the PROSE changes language. Code, identifiers, file paths,
+ * commands and JSON keys stay exactly as written, because translating them produces code that
+ * does not run and payloads whose keys nobody can parse.
+ *
+ * @param {string} systemPrompt Base system prompt (may be empty).
+ * @param {string} [language] Two-to-three letter code; defaults to AI_LANG.
+ */
+export function withLanguageInstruction(systemPrompt, language = getLanguage()) {
+  const base = typeof systemPrompt === 'string' ? systemPrompt : '';
+  const code = normalizeLanguage(language);
+  if (code === DEFAULT_LANGUAGE) return base;
+  const name = LANGUAGE_NAMES[code] || code;
+  const line =
+    `Answer all prose in ${name} (${code}). ` +
+    `Keep code, identifiers, file paths, commands and JSON keys exactly as written — never translate them.`;
+  return base ? `${base}\n\n${line}` : line;
+}
+
+/** The system prompt a caller asked for, before any language line is added. */
+function resolveBaseSystemPrompt(options) {
+  if (typeof options.systemPrompt === 'string' && options.systemPrompt !== '') return options.systemPrompt;
+  return options.useSystemPrompt === true ? DEEP_THINKING_SYSTEM_PROMPT : '';
+}
+
+/**
+ * Add the language line to the resolved system prompt.
+ * `langInstruction:false` opts out — that is how structured JSON calls keep English keys.
+ * Exported so the opt-out path is testable without a live provider.
+ */
+export function applyLanguageOptions(options = {}) {
+  if (options.langInstruction === false) return options;
+  return {
+    ...options,
+    systemPrompt: withLanguageInstruction(resolveBaseSystemPrompt(options), options.lang || getLanguage()),
+  };
+}
+
+/** Options that mark a call as structured: no language line, JSON keys stay English. */
+export const STRUCTURED_CALL_OPTIONS = Object.freeze({ langInstruction: false });
 
 /**
  * Low-level call. Returns the raw provider response object.
@@ -119,7 +166,9 @@ async function callGeminiRaw(prompt, options = {}) {
  * meaningless "no content" error to every caller.
  */
 export async function callAI(prompt, optionsOrBoolean = {}) {
-  const options = normalizeOptions(optionsOrBoolean);
+  // The language line is applied here (and in callAIStreaming), never inside callAIRaw, so
+  // structured callers can opt out with `langInstruction:false`.
+  const options = applyLanguageOptions(normalizeOptions(optionsOrBoolean));
   const first = await callAIRaw(prompt, options);
   const firstContent = first?.choices?.[0]?.message?.content;
   const firstFinish = first?.choices?.[0]?.finish_reason;
@@ -162,7 +211,13 @@ export async function callAIJson(prompt, optionsOrBoolean = {}) {
 
 Return ONLY one JSON object. No prose, no markdown fence, no explanation.`;
 
-  const text = await callAI(instruction, { ...options, useSystemPrompt: options.useSystemPrompt === true });
+  // Structured calls deliberately ignore AI_LANG / --lang: the reply is data, and its keys
+  // and enum values must stay English so every parser and prompt that reads them still works.
+  const text = await callAI(instruction, {
+    ...options,
+    useSystemPrompt: options.useSystemPrompt === true,
+    ...STRUCTURED_CALL_OPTIONS,
+  });
   const parsed = robustJSONParse(text);
   if (!parsed || typeof parsed !== 'object') {
     throw new Error(`Expected a JSON object from the model, got: ${text.slice(0, 240).replace(/\s+/g, ' ')}`);
@@ -193,12 +248,16 @@ export async function callAIWithThinking(prompt, optionsOrBoolean = {}) {
 export async function callAIStreaming(prompt, onChunk, optionsOrBoolean = {}) {
   const options = normalizeOptions(optionsOrBoolean);
   const provider = normalizeProvider(options.provider || getProvider());
-  const systemPrompt =
+  const baseSystemPrompt =
     options.systemPrompt !== undefined
       ? options.systemPrompt
       : options.useSystemPrompt === false
         ? ''
         : DEEP_THINKING_SYSTEM_PROMPT;
+  const systemPrompt =
+    options.langInstruction === false
+      ? baseSystemPrompt
+      : withLanguageInstruction(baseSystemPrompt, options.lang || getLanguage());
 
   const model = options.model || getModel(provider);
 

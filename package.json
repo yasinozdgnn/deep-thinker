@@ -1,6 +1,6 @@
 {
   "name": "deep-thinker",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Autonomous CLI coding agent: multi-agent swarm, real static security scanner, guarded command execution, local TF-IDF project search.",
   "main": "index.js",
   "type": "module",
@@ -43,6 +43,9 @@
   },
   "engines": {
     "node": ">=18.17"
+  },
+  "optionalDependencies": {
+    "@huggingface/transformers": "^3.7.0"
   },
   "repository": {
     "type": "git",

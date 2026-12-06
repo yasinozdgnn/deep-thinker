@@ -3,10 +3,11 @@
  *
  * WHAT THIS IS (honest description)
  * --------------------------------
- *   local TF-IDF bag-of-words vectors — not neural embeddings.
+ *   By default: local TF-IDF bag-of-words vectors — not neural embeddings.
+ *   Optionally: DENSE neural vectors, when the caller supplies them.
  *
- * This module does NOT call any API and does NOT use a neural encoder. For each
- * document it builds a sparse term vector with:
+ * This module does NOT call any API and does NOT itself use a neural encoder.
+ * For each document it builds a sparse term vector with:
  *   - tokenisation (unicode-aware, camelCase/snake_case splitting, light stemming)
  *   - stop-word removal (en + tr)
  *   - sublinear term frequency:  tf = 1 + log(count)
@@ -16,9 +17,22 @@
  * What that means in practice: it ranks documents by *lexical* overlap weighted
  * by term rarity. It handles paraphrases that share content words ("prevent
  * data loss" vs "data loss prevention"), not true synonymy ("car" vs
- * "automobile" share nothing unless both appear in the corpus). Any claim that
- * this is a neural/semantic embedding model would be false; a real embedding
- * backend can be plugged in later behind the same `search()` contract.
+ * "automobile" share nothing unless both appear in the corpus).
+ *
+ * DENSE (NEURAL) VECTORS — OPT-IN
+ * -------------------------------
+ *   `upsert(doc, {embedding})` stores a supplied dense vector instead of a
+ *   TF-IDF one (`memory/embeddings.js` produces them; that path is opt-in and
+ *   needs a ~90 MB model download — the default here stays offline TF-IDF).
+ *   The store never encodes text itself, so it has no model dependency.
+ *
+ *   Two vector kinds can coexist in one file, and they are NEVER compared
+ *   against each other: scoring a TF-IDF query against dense documents (or the
+ *   reverse) is a category error that would silently return noise, so
+ *   `searchWithMeta()` skips the mismatched documents and reports exactly what
+ *   happened (`meta.mismatch`, `meta.fellBack`, `meta.skippedDocs`).
+ *   `search()` keeps its old array return type and carries that metadata as a
+ *   non-enumerable `meta` property.
  *
  * STORAGE
  * -------
@@ -131,9 +145,95 @@ export function cosineSimilarity(vecA, vecB) {
   return dot;
 }
 
+/**
+ * Cosine similarity for DENSE vectors (Float32Array / number[]).
+ *
+ * Stored dense vectors are already L2-normalised, so this is normally a plain
+ * dot product. The norms are still computed (they are ~1.0) so the function is
+ * correct for raw, un-normalised input too — a self-comparison is 1.0 and
+ * orthogonal vectors are 0.0 either way. Different dimensions => 0 (and the
+ * caller reports the mismatch; see `searchWithMeta`).
+ */
+export function denseCosineSimilarity(vecA, vecB) {
+  if (!vecA || !vecB) return 0;
+  const a = vecA.length !== undefined ? vecA : (vecA.data ?? []);
+  const b = vecB.length !== undefined ? vecB : (vecB.data ?? []);
+  if (!a.length || !b.length || a.length !== b.length) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  if (!normA || !normB) return 0;
+  const similarity = dot / (Math.sqrt(normA) * Math.sqrt(normB));
+  // Guard against float noise pushing a self-comparison past 1.
+  return Math.min(1, Math.max(-1, similarity));
+}
+
+/** L2-normalise a dense vector in place (and return it). */
+export function normalizeDense(vector) {
+  let sumSquares = 0;
+  for (let i = 0; i < vector.length; i++) sumSquares += vector[i] * vector[i];
+  const norm = Math.sqrt(sumSquares);
+  if (!norm) return vector;
+  for (let i = 0; i < vector.length; i++) vector[i] /= norm;
+  return vector;
+}
+
+/**
+ * The text a document is vectorised from: body/content + path + summary + tags.
+ * Shared by the TF-IDF path and by callers that embed documents with
+ * `memory/embeddings.js`, so both backends see the same words.
+ */
+export function composeText(fileData) {
+  const parts = [];
+  if (!fileData) return '';
+  if (typeof fileData.text === 'string' && fileData.text.trim()) parts.push(fileData.text);
+  if (typeof fileData.content === 'string') parts.push(fileData.content);
+  // id (usually a file path) is a strong signal: "memory/persistent.js"
+  if (fileData.id) parts.push(String(fileData.id).split(/[\\/]/).join(' '));
+  if (fileData.summary) parts.push(String(fileData.summary));
+  if (Array.isArray(fileData.tags) && fileData.tags.length) parts.push(fileData.tags.join(' '));
+  else if (typeof fileData.tags === 'string' && fileData.tags.trim()) parts.push(fileData.tags);
+  return parts.join('\n');
+}
+
 function nowStamp() {
   return new Date().toISOString().replace(/[:.]/g, '-');
 }
+
+/**
+ * Accept a dense vector from a caller (or from disk) and return a fresh,
+ * L2-normalised Float32Array. Returns null when nothing usable was supplied.
+ * Throws only when something *was* supplied but is not a vector of finite
+ * numbers — silently degrading that to TF-IDF would hide a caller bug.
+ */
+function coerceEmbedding(value, { strict = false } = {}) {
+  if (value === undefined || value === null) return null;
+  const isTyped = value instanceof Float32Array || value instanceof Float64Array;
+  if (!isTyped && !Array.isArray(value)) {
+    if (strict) throw new TypeError('`embedding` must be a Float32Array or an array of numbers');
+    return null;
+  }
+  if (value.length === 0) {
+    if (strict) throw new TypeError('`embedding` must not be empty');
+    return null;
+  }
+  const vector = new Float32Array(value.length);
+  for (let i = 0; i < value.length; i++) {
+    const n = Number(value[i]);
+    if (!Number.isFinite(n)) {
+      if (strict) throw new TypeError(`\`embedding\` contains a non-finite value at index ${i}`);
+      return null;
+    }
+    vector[i] = n;
+  }
+  return normalizeDense(vector);
+}
+
 
 export class SimpleVectorStore {
   /**
@@ -213,6 +313,7 @@ export class SimpleVectorStore {
 
     this.data = docs.filter(d => d && typeof d.id === 'string').map(d => {
       const tf = d.tf && typeof d.tf === 'object' ? d.tf : termFrequencies(tokenize(d.text || ''));
+      const embedding = coerceEmbedding(d.embedding);
       return {
         id: d.id,
         content_hash: d.content_hash || null,
@@ -221,11 +322,14 @@ export class SimpleVectorStore {
         text: typeof d.text === 'string' ? d.text : '',
         tf,
         length: typeof d.length === 'number' ? d.length : Object.values(tf).reduce((a, b) => a + b, 0),
+        vector_kind: embedding ? 'embedding' : 'tfidf',
+        embedding,
         last_updated: d.last_updated || Date.now(),
         _vector: null,
         _vectorVersion: -1
       };
     });
+
     this._rebuildStats();
     this.loaded = true;
     return this;
@@ -269,16 +373,22 @@ export class SimpleVectorStore {
     const payload = JSON.stringify({
       version: STORE_VERSION,
       savedAt: new Date().toISOString(),
-      docs: this.data.map(d => ({
-        id: d.id,
-        content_hash: d.content_hash,
-        summary: d.summary,
-        tags: d.tags,
-        text: d.text || '',
-        tf: d.tf,
-        length: d.length,
-        last_updated: d.last_updated
-      }))
+      docs: this.data.map(d => {
+        const row = {
+          id: d.id,
+          content_hash: d.content_hash,
+          summary: d.summary,
+          tags: d.tags,
+          text: d.text || '',
+          tf: d.tf,
+          length: d.length,
+          vector_kind: d.vector_kind || 'tfidf',
+          last_updated: d.last_updated
+        };
+        // Dense vectors are persisted as plain arrays (JSON has no Float32Array).
+        if (d.vector_kind === 'embedding' && d.embedding) row.embedding = Array.from(d.embedding);
+        return row;
+      })
     }, null, 2);
 
     const dir = path.dirname(this.storagePath);
@@ -292,7 +402,7 @@ export class SimpleVectorStore {
   // ─── write API ─────────────────────────────────────────────────
   /**
    * Insert or update a document.
-   * @param {{id:string, [key:string]:any}} fileData
+   * @param {{id:string, embedding?:Float32Array|number[], [key:string]:any}} fileData
    * @param {{save?:boolean}} [options] pass `{save:false}` to batch writes.
    */
   async upsert(fileData, options = {}) {
@@ -302,6 +412,9 @@ export class SimpleVectorStore {
     const { save = true } = options;
     const index = this.data.findIndex(d => d.id === fileData.id);
     const previous = index >= 0 ? this.data[index] : null;
+
+    // A supplied dense vector wins; otherwise the TF-IDF path runs exactly as before.
+    const embedding = coerceEmbedding(fileData.embedding, { strict: true });
 
     const text = this._composeText(fileData);
     const tags = Array.isArray(fileData.tags)
@@ -316,6 +429,8 @@ export class SimpleVectorStore {
       text,
       tf: termFrequencies(tokenize(text)),
       length: 0,
+      vector_kind: embedding ? 'embedding' : 'tfidf',
+      embedding,
       last_updated: Date.now(),
       _vector: null,
       _vectorVersion: -1
@@ -337,15 +452,7 @@ export class SimpleVectorStore {
   }
 
   _composeText(fileData) {
-    const parts = [];
-    if (typeof fileData.text === 'string' && fileData.text.trim()) parts.push(fileData.text);
-    if (typeof fileData.content === 'string') parts.push(fileData.content);
-    // id (usually a file path) is a strong signal: "memory/persistent.js"
-    if (fileData.id) parts.push(String(fileData.id).split(/[\\/]/).join(' '));
-    if (fileData.summary) parts.push(String(fileData.summary));
-    if (Array.isArray(fileData.tags) && fileData.tags.length) parts.push(fileData.tags.join(' '));
-    else if (typeof fileData.tags === 'string' && fileData.tags.trim()) parts.push(fileData.tags);
-    return parts.join('\n');
+    return composeText(fileData);
   }
 
   _incrementDf(tf) {
@@ -385,6 +492,8 @@ export class SimpleVectorStore {
       tags: doc.tags,
       text: doc.text,
       length: doc.length,
+      vector_kind: this._kindOf(doc),
+      embedding_dim: doc.embedding ? doc.embedding.length : null,
       last_updated: doc.last_updated
     };
   }
@@ -397,6 +506,8 @@ export class SimpleVectorStore {
       tags: d.tags,
       text: d.text,
       length: d.length,
+      vector_kind: this._kindOf(d),
+      embedding_dim: d.embedding ? d.embedding.length : null,
       last_updated: d.last_updated
     }));
   }
@@ -420,6 +531,27 @@ export class SimpleVectorStore {
     const doc = this.data.find(d => d.id === id);
     if (!doc) return null;
     return this._vectorFor(doc);
+  }
+
+  /** Dense vector for a document (null when it was indexed with TF-IDF). */
+  getEmbedding(id) {
+    const doc = this.data.find(d => d.id === id);
+    if (!doc || doc.vector_kind !== 'embedding' || !doc.embedding) return null;
+    return doc.embedding;
+  }
+
+  /** How many documents carry each vector kind. */
+  vectorKinds() {
+    const counts = { tfidf: 0, embedding: 0 };
+    for (const doc of this.data) {
+      if (doc.vector_kind === 'embedding' && doc.embedding) counts.embedding++;
+      else counts.tfidf++;
+    }
+    return counts;
+  }
+
+  _kindOf(doc) {
+    return doc.vector_kind === 'embedding' && doc.embedding ? 'embedding' : 'tfidf';
   }
 
   _vectorFor(doc) {
@@ -447,35 +579,157 @@ export class SimpleVectorStore {
 
   /**
    * Cosine-similarity search.
+   *
+   * Same signature and same array return value as before; the extra detail
+   * (which vector kind was used, whether a mismatch was detected) rides along
+   * as a non-enumerable `meta` property and on `this.lastSearchMeta`.
+   *
    * @param {string} query
    * @param {number} [k=5]
-   * @param {{minScore?:number, filter?:(doc:object)=>boolean}} [options]
+   * @param {{minScore?:number, filter?:(doc:object)=>boolean, embedding?:Float32Array|number[], fallbackToTfidf?:boolean}} [options]
    * @returns {Array<{id:string, score:number, summary:string, tags:string[], matchedTerms:string[]}>}
    */
   search(query, k = 5, options = {}) {
-    const { minScore = 1e-9, filter = null } = options;
-    const queryVector = this.embedQuery(query);
-    const queryTerms = Object.keys(queryVector);
-    if (queryTerms.length === 0) return [];
+    const { results, meta } = this.searchWithMeta(query, k, options);
+    Object.defineProperty(results, 'meta', { value: meta, enumerable: false, configurable: true });
+    this.lastSearchMeta = meta;
+    return results;
+  }
+
+  /**
+   * Like `search()`, but returns the ranking AND the provenance.
+   *
+   * Dense and sparse vectors are never compared: a mismatched document is
+   * skipped and counted, never silently scored as zero-and-therefore-irrelevant.
+   * When an embedding query hits a TF-IDF-only corpus (no embeddings were ever
+   * indexed) the query text is used to fall back to TF-IDF *and* the fallback is
+   * reported (`meta.fellBack === 'tfidf'`). The reverse case cannot be fixed
+   * locally — a text query cannot be turned into a dense vector without the
+   * model — so it returns no hits with an explanatory `meta.note`.
+   *
+   * @param {string} query
+   * @param {number} [k=5]
+   * @param {object} [options]
+   * @returns {{results:Array<object>, meta:object}}
+   */
+  searchWithMeta(query, k = 5, options = {}) {
+    const {
+      minScore = 1e-9,
+      filter = null,
+      embedding = null,
+      fallbackToTfidf = true
+    } = options;
+
+    const queryEmbedding = coerceEmbedding(embedding);
+    const queryKind = queryEmbedding ? 'embedding' : 'tfidf';
+    const corpusKinds = this.vectorKinds();
+    const meta = {
+      queryKind,
+      effectiveKind: queryKind,
+      corpusKinds,
+      totalDocs: this.data.length,
+      mismatch: false,
+      fellBack: null,
+      skippedDocs: 0,
+      dimMismatches: 0,
+      queryDim: queryEmbedding ? queryEmbedding.length : null,
+      note: null
+    };
+
+    if (this.data.length === 0) {
+      return { results: [], meta };
+    }
+
+    const sameKindDocs = this.data.filter((doc) => this._kindOf(doc) === queryKind);
+    const scoreable = filter ? sameKindDocs.filter((doc) => filter(doc)) : sameKindDocs;
+
+    // ── mismatch handling: never compare across vector kinds ──────
+    if (sameKindDocs.length < this.data.length) {
+      meta.mismatch = true;
+      meta.skippedDocs = this.data.length - sameKindDocs.length;
+    }
+
+    if (scoreable.length === 0) {
+      const hasText = typeof query === 'string' && tokenize(query).length > 0;
+
+      if (queryKind === 'embedding' && fallbackToTfidf && hasText && corpusKinds.tfidf > 0) {
+        // Nothing in this index was ever embedded: rank lexically instead, and
+        // say so in the result. This is the "package installed, index built with
+        // TF-IDF" case — reporting it is the whole point.
+        meta.effectiveKind = 'tfidf';
+        meta.fellBack = 'tfidf';
+        meta.skippedDocs = 0;
+        meta.note =
+          'The index holds TF-IDF vectors only, so the query embedding was NOT used and no ' +
+          'cross-backend score was computed. Ranked with offline TF-IDF instead; re-run ' +
+          'index_codebase with backend "embedding" for true neural ranking.';
+        const fallback = this.searchWithMeta(query, k, {
+          minScore,
+          filter,
+          embedding: null,
+          fallbackToTfidf: false
+        });
+        meta.corpusKinds = fallback.meta.corpusKinds;
+        return { results: fallback.results, meta };
+      }
+
+      if (queryKind === 'tfidf' && corpusKinds.embedding > 0 && !hasText) {
+        meta.note = 'No query text and no query embedding: nothing to rank with.';
+        return { results: [], meta };
+      }
+
+      if (queryKind === 'tfidf' && corpusKinds.embedding > 0) {
+        meta.note =
+          'Every indexed document carries a dense (neural) vector, so the TF-IDF query was NOT compared ' +
+          'against them — cross-backend scores would be meaningless. Pass `{embedding}` (from ' +
+          'memory/embeddings.js) or re-index with backend "tfidf".';
+        return { results: [], meta };
+      }
+
+      return { results: [], meta };
+    }
+
+    // ── scoring: like-with-like only ─────────────────────────────
+    const queryVector = queryKind === 'tfidf' ? this.embedQuery(query) : null;
+    const queryTerms = queryVector ? Object.keys(queryVector) : [];
+    if (queryKind === 'tfidf' && queryTerms.length === 0) return { results: [], meta };
 
     const hits = [];
-    for (const doc of this.data) {
-      if (filter && !filter(doc)) continue;
-      const vector = this._vectorFor(doc);
-      const score = cosineSimilarity(queryVector, vector);
+    for (const doc of scoreable) {
+      let score;
+      let matchedTerms = [];
+      if (queryKind === 'embedding') {
+        if (doc.embedding.length !== queryEmbedding.length) {
+          meta.dimMismatches++;
+          meta.mismatch = true;
+          continue;
+        }
+        score = denseCosineSimilarity(queryEmbedding, doc.embedding);
+      } else {
+        const vector = this._vectorFor(doc);
+        score = cosineSimilarity(queryVector, vector);
+        matchedTerms = queryTerms.filter(t => vector[t] !== undefined);
+      }
       if (score <= minScore) continue;
-      const matchedTerms = queryTerms.filter(t => vector[t] !== undefined);
       hits.push({
         id: doc.id,
         score,
+        vectorKind: queryKind,
         summary: doc.summary,
         tags: doc.tags,
         matchedTerms
       });
     }
 
+    if (meta.mismatch && !meta.note) {
+      meta.note =
+        `Skipped ${meta.skippedDocs} document(s) holding the other vector kind` +
+        (meta.dimMismatches ? ` and ${meta.dimMismatches} with a different embedding dimension` : '') +
+        ' — dense and TF-IDF vectors are never compared.';
+    }
+
     hits.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-    return hits.slice(0, k);
+    return { results: hits.slice(0, k), meta };
   }
 
   /** Debug/inspection helper. */
@@ -486,7 +740,9 @@ export class SimpleVectorStore {
       dfVersion: this.dfVersion,
       storagePath: this.storagePath,
       writes: this.writeCount,
-      backend: 'local-tf-idf-bag-of-words'
+      backend: 'local-tf-idf-bag-of-words',
+      vectorKinds: this.vectorKinds(),
+      embeddingDim: this.data.find(d => d.vector_kind === 'embedding' && d.embedding)?.embedding.length ?? null
     };
   }
 }

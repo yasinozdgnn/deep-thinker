@@ -1,5 +1,6 @@
 import { callAI } from '../../helpers/index.js';
 import { CODE_QUALITY_REQUIREMENTS, PREMIUM_UI_GUIDELINES, getFrameworkRules } from '../../prompts/index.js';
+import { getStyleProfileSync, stylePromptSection } from '../../memory/style-profile.js';
 
 export class BaseAgent {
   constructor(name, role, config = {}) {
@@ -45,14 +46,44 @@ Output a detailed design document (Markdown).`;
   }
 }
 
+/**
+ * Coder agent.
+ *
+ * When a project path is available (on the task context or on the agent), the prompt
+ * carries the project's MEASURED conventions from `memory/style-profile.js` so generated
+ * code matches the surrounding code instead of an assumed style. With no project path
+ * the prompt is byte-for-byte what it was before: no conventions are invented.
+ */
 export class CoderAgent extends BaseAgent {
-  constructor() {
-    super('Codey', 'coder');
+  constructor(config = {}) {
+    super('Codey', 'coder', config);
+    this.projectPath = config.projectPath || null;
+  }
+
+  /** Point this agent at a project so its measured conventions can be injected. */
+  setProjectPath(projectPath) {
+    this.projectPath = projectPath || null;
+  }
+
+  /**
+   * The measured-conventions block for one task, or '' when no project path is known.
+   * Never throws: a style measurement must not be able to break code generation.
+   */
+  styleSection(context = {}) {
+    const projectPath = context.projectPath || this.projectPath;
+    if (!projectPath) return '';
+    try {
+      return stylePromptSection(getStyleProfileSync(projectPath));
+    } catch (error) {
+      this.log(`measured style unavailable (${error.message}) — continuing without it`);
+      return '';
+    }
   }
 
   buildPrompt(context) {
     const stackRules = getFrameworkRules(context.stack || []);
-    
+    const styleSection = this.styleSection(context);
+
     return `Persona: Principal Software Engineer
 Goal: Implement the technical blueprint with Zero-Bug/Production-Grade quality.
 
@@ -61,7 +92,7 @@ ${CODE_QUALITY_REQUIREMENTS}
 ${PREMIUM_UI_GUIDELINES}
 
 ${stackRules}
-
+${styleSection ? `\n${styleSection}\n` : ''}
 Task: ${context.task}
 Architect's Design: ${context.design}
 ${context.uiDesign ? `\n🎨 UI Design Spec:\n${typeof context.uiDesign === 'string' ? context.uiDesign : JSON.stringify(context.uiDesign, null, 2).slice(0, 3000)}` : ''}
