@@ -9,35 +9,9 @@ import { securityTools } from './security.js';
 import { apiTools } from './api.js';
 import { projectTools } from './project.js';
 import { agentTools } from './agent.js';
+import { executionTools } from './execution.js';
 import { architectTools } from './architect.js';
 import { opencodeTools } from './opencode.js';
-
-const executionTools = [
-  {
-    name: "run_in_sandbox",
-    description: "Safely execute a code snippet in an isolated sandbox environment. Supported languages: javascript, python, bash, typescript, php, go (golang).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        code: {
-          type: "string",
-          description: "The source code to execute"
-        },
-        language: {
-          type: "string",
-          description: "Programming language (javascript, python, bash, typescript)",
-          default: "javascript"
-        },
-        dependencies: {
-          type: "array",
-          items: { type: "string" },
-          description: "List of dependencies (experimental)"
-        }
-      },
-      required: ["code"]
-    }
-  }
-];
 
 const swarmTools = [
   {
@@ -76,7 +50,7 @@ const memoryTools = [
   },
   {
     name: "semantic_search",
-    description: "Search the codebase using natural language (e.g., 'find the authentication logic' or 'where are API keys validated?')",
+    description: "Search the indexed codebase with a natural-language query (e.g., 'find the authentication logic'). Uses tf-idf cosine similarity over the memory index.",
     inputSchema: {
       type: "object",
       properties: {
@@ -87,6 +61,10 @@ const memoryTools = [
         projectPath: {
           type: "string",
           description: "Root path of the project (optional)"
+        },
+        limit: {
+          type: "number",
+          description: "Maximum number of documents to return (default: 10, max: 30)"
         }
       },
       required: ["query"]

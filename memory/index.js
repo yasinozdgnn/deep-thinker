@@ -1,6 +1,9 @@
-import { ProjectMemory, LearningMemory, CheckpointManager, closeDatabase } from './persistent.js';
+import { ProjectMemory, LearningMemory, CheckpointManager, closeDatabase, memoryBackendInfo } from './persistent.js';
 import { SessionMemory } from './session.js';
 import { generateProjectId } from '../config.js';
+import { getSharedTracker } from '../learning/tracker.js';
+import { SemanticSearch } from './semantic-search.js';
+import { CodeIndexer } from './CodeIndexer.js';
 
 export class MemoryManager {
   constructor(projectPath = null) {
@@ -11,6 +14,8 @@ export class MemoryManager {
     this.learning = projectPath ? new LearningMemory(projectPath) : null;
     this.checkpoint = projectPath ? new CheckpointManager(projectPath) : null;
     this.session = new SessionMemory();
+    // Process-wide learning statistics fed by every recorded tool execution.
+    this.tracker = getSharedTracker();
   }
   
   setProject(projectPath) {
@@ -52,6 +57,17 @@ export class MemoryManager {
       success,
       executionTime
     });
+
+    // Real learning signal: one event per execution, in-process and persisted.
+    this.tracker.recordOutcome({
+      tool: toolName,
+      taskType: context?.taskType,
+      strategy: toolName,
+      success,
+      executionTime,
+      error: success ? null : outputSummary,
+      context
+    });
     
     if (this.learning) {
       await this.learning.recordToolUsage(toolName, context, success, executionTime, inputSummary, outputSummary);
@@ -87,8 +103,44 @@ export class MemoryManager {
   }
   
   async getBestToolForTask(taskType) {
-    if (!this.learning) return null;
+    if (!this.learning) return this.tracker.getBestToolForTask(taskType);
     return await this.learning.getBestToolForTask(taskType);
+  }
+
+  /** Ordered tool preference for a task type (learned from recorded outcomes). */
+  async getToolOrdering(taskType) {
+    const persisted = this.learning ? await this.learning.rankToolsForTask(taskType) : [];
+    const learned = this.tracker.rankTools(taskType);
+    if (learned.length === 0) return persisted;
+    if (persisted.length === 0) return learned;
+    // Merge: keep persisted ordering, append tracker-only tools afterwards.
+    const seen = new Set(persisted.map(p => p.tool_name));
+    return [...persisted, ...learned.filter(l => !seen.has(l.tool_name))];
+  }
+
+  /** Backend + storage diagnostics (never invented: read from the real layer). */
+  getBackendInfo() {
+    return {
+      ...memoryBackendInfo(),
+      learningEvents: this.tracker.totalEvents
+    };
+  }
+
+  /** Semantic-ish (TF-IDF cosine) search over the indexed project files. */
+  async searchProject(query, options = {}) {
+    const projectPath = this.projectPath || process.cwd();
+    const search = new SemanticSearch(projectPath, {
+      indexPath: options.indexPath,
+      llm: options.llm || null,
+      onWarning: options.onWarning
+    });
+    return await search.search(query, options);
+  }
+
+  async indexProject(options = {}) {
+    const projectPath = this.projectPath || process.cwd();
+    const indexer = new CodeIndexer(projectPath, options);
+    return await indexer.index();
   }
   
   async saveCheckpoint(planId, stepIndex, state, fileSnapshots = {}) {
@@ -152,38 +204,55 @@ export class MemoryManager {
     const insights = {
       topic,
       projectId: this.projectId,
-      generatedAt: new Date().toISOString()
+      generatedAt: new Date().toISOString(),
+      backend: this.getBackendInfo().backend,
+      storeBackend: 'tf-idf cosine (local) + ' + this.getBackendInfo().backend
     };
-    
-    if (!this.learning) {
-      return { ...insights, message: 'No project context available' };
+
+    // Learnings come from the in-process tracker, so insights exist even
+    // without a project path (they are not tied to a persisted row).
+    const trackerInsights = this.tracker.getInsights();
+    if (topic === 'tools' || topic === 'performance' || topic === 'all') {
+      insights.toolSuccessRates = trackerInsights.toolSuccessRates;
+      insights.slowestTools = trackerInsights.slowestTools;
+      insights.totalRecordedEvents = trackerInsights.totalEvents;
     }
-    
+    if (topic === 'errors' || topic === 'all') {
+      insights.recurringErrors = trackerInsights.recurringErrors;
+    }
+    if (topic === 'patterns' || topic === 'all') {
+      insights.bestToolsPerTask = trackerInsights.bestToolsPerTask;
+      insights.sessionHistory = this.session.getRecentHistory(20);
+    }
+    if (topic === 'all' || topic === 'performance') {
+      insights.suggestions = trackerInsights.suggestions;
+    }
+
+    if (!this.learning) {
+      return { ...insights, message: 'No project context: only in-process learnings are available' };
+    }
+
     if (topic === 'tools' || topic === 'all') {
       const stats = await this.learning.getToolStats();
-      insights.toolStats = stats.map(s => ({
+      insights.toolStats = (stats || []).map(s => ({
         name: s.tool_name,
         totalCalls: s.total_calls,
         successRate: s.total_calls > 0 ? (s.success_count / s.total_calls * 100).toFixed(1) + '%' : 'N/A',
         avgTime: s.avg_execution_time ? Math.round(s.avg_execution_time) + 'ms' : 'N/A'
       }));
     }
-    
+
     if (topic === 'errors' || topic === 'all') {
       const errors = await this.learning.getRecentErrors(null, 10);
-      insights.recentErrors = errors.map(e => ({
-        tool: e.tool_name,
-        type: e.error_type,
-        message: e.error_message,
+      insights.recentErrors = (errors || []).map(e => ({
+        tool: e.tool_name ?? e.toolName,
+        type: e.error_type ?? e.errorType,
+        message: e.error_message ?? e.errorMessage,
         resolution: e.resolution,
-        date: e.created_at
+        date: e.created_at ?? e.createdAt
       }));
     }
-    
-    if (topic === 'patterns' || topic === 'all') {
-      insights.sessionHistory = this.session.getRecentHistory(20);
-    }
-    
+
     return insights;
   }
   

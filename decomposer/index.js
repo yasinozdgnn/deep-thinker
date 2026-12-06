@@ -1,11 +1,15 @@
 import { generateUUID } from '../config.js';
 import { MemoryManager } from '../memory/index.js';
 import { defaultRegistry } from '../registry/ToolRegistry.js';
+import { robustJSONParse } from '../helpers/json-utils.js';
 
 export const DECOMPOSITION_CONFIG = {
   maxSubtasks: 10,
   minComplexityForDecomposition: 3,
   dependencyResolutionTimeout: 30000,
+  // Hard cap on model attempts for subtask generation. Without it, a single unparseable
+  // reply sent generateSubtasks <-> generateSubtasksWithAI into infinite mutual recursion.
+  maxAIAttempts: 2,
   complexityThresholds: {
     simple: 1,
     medium: 3,
@@ -38,22 +42,31 @@ export class TaskDecomposer {
     const complexity = await this.analyzeComplexity(task, context);
     
     if (complexity.score < DECOMPOSITION_CONFIG.minComplexityForDecomposition) {
+      // BUG FIX: the simple-task plan used `groups: [[0]]` while the only subtask has id 1.
+      // AgentCoordinator maps `group.subtaskIds || group` through a Map keyed by subtask id,
+      // so `[0]` resolved to nothing -> the group was skipped -> the task "completed"
+      // without executing anything. Ids and groups now come from one place.
+      const simpleSubtasks = [{
+        id: 1,
+        description: task,
+        tool: complexity.suggestedTool,
+        args: context,
+        dependencies: [],
+        parallelGroup: 0,
+        priority: 1
+      }];
+      const simpleGroups = [simpleSubtasks.map(s => s.id)];
+
       return {
         taskId,
         originalTask: task,
         complexity,
         decomposed: false,
         reason: 'Task is simple enough to execute directly',
-        subtasks: [{
-          id: 1,
-          description: task,
-          tool: complexity.suggestedTool,
-          args: context,
-          dependencies: [],
-          parallelGroup: 0,
-          priority: 1
-        }],
-        executionPlan: { sequential: false, groups: [[0]] }
+        subtasks: simpleSubtasks,
+        parallelGroups: simpleGroups,
+        executionPlan: this.buildExecutionPlan(simpleGroups),
+        decompositionTime: Date.now() - startTime
       };
     }
     
@@ -215,8 +228,14 @@ export class TaskDecomposer {
     const subtasks = [];
     
     if (this.aiClient) {
+      // BUG FIX (infinite mutual recursion): `generateSubtasks -> generateSubtasksWithAI
+      // -> JSON.parse throws -> catch -> generateSubtasks` looped forever (measured: >5
+      // levels deep, 6 API calls, never returned). The AI path now returns null on failure
+      // and this method simply falls through to the deterministic pattern-based splitter.
       const aiSubtasks = await this.generateSubtasksWithAI(task, context, complexity);
-      return aiSubtasks;
+      if (Array.isArray(aiSubtasks) && aiSubtasks.length > 0) {
+        return aiSubtasks.slice(0, DECOMPOSITION_CONFIG.maxSubtasks);
+      }
     }
     
     const patterns = this.extractTaskPatterns(task);
@@ -267,13 +286,30 @@ export class TaskDecomposer {
     return subtasks.slice(0, DECOMPOSITION_CONFIG.maxSubtasks);
   }
   
+  /**
+   * Ask the model for subtasks.
+   *
+   * Returns an array, or **null** when the model could not produce usable output. It must
+   * never call back into generateSubtasks (that was the infinite recursion), and it must
+   * never use raw JSON.parse on model text (that is what triggered the catch in the first
+   * place). Attempts are capped by DECOMPOSITION_CONFIG.maxAIAttempts.
+   */
   async generateSubtasksWithAI(task, context, complexity) {
+    if (typeof this.aiClient === 'function' && typeof this.aiClient.chat !== 'function') {
+      // Some callers inject a bare function instead of { chat }.
+      this.aiClient = { chat: this.aiClient };
+    }
+    if (typeof this.aiClient?.chat !== 'function') {
+      console.error('[DECOMPOSER] aiClient has no chat() method — falling back to pattern-based decomposition.');
+      return null;
+    }
+
     const prompt = `
 Analyze this task and break it down into subtasks:
 
 Task: ${task}
 Context: ${JSON.stringify(context)}
-Complexity: ${complexity.level}
+Complexity: ${complexity?.level || 'unknown'}
 
 Return a JSON array of subtasks with format:
 [{
@@ -290,22 +326,59 @@ analyze_directory, read_project, deep_think_chat
 Return ONLY the JSON array, no other text.
 `;
 
-    try {
-      const response = await this.aiClient.chat(prompt);
-      const parsed = JSON.parse(response);
-      
-      return parsed.map((item, index) => ({
-        id: index + 1,
-        description: item.description,
-        tool: item.tool || 'deep_think_chat',
-        args: { ...context, prompt: item.description },
-        dependencies: item.dependencies || [],
-        parallelGroup: item.canParallelize ? 0 : index,
-        priority: index + 1
-      }));
-    } catch {
-      return this.generateSubtasks(task, context, complexity);
+    const maxAttempts = Math.max(1, DECOMPOSITION_CONFIG.maxAIAttempts || 1);
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let response;
+      try {
+        response = await this.aiClient.chat(prompt);
+      } catch (error) {
+        console.error(`[DECOMPOSER] Subtask AI call failed (attempt ${attempt}/${maxAttempts}): ${error.message}`);
+        continue;
+      }
+
+      const parsed = robustJSONParse(response);
+      const list = Array.isArray(parsed)
+        ? parsed
+        : (Array.isArray(parsed?.subtasks) ? parsed.subtasks : null);
+
+      if (!list) {
+        const snippet = String(response ?? '').slice(0, 160).replace(/\s+/g, ' ');
+        console.error(`[DECOMPOSER] Subtask reply was not a JSON array (attempt ${attempt}/${maxAttempts}): ${snippet}`);
+        continue;
+      }
+
+      const mapped = [];
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const description = typeof item.description === 'string'
+          ? item.description.trim()
+          : (typeof item.task === 'string' ? item.task.trim() : '');
+        if (description.length < 3) continue;
+
+        const deps = Array.isArray(item.dependencies)
+          ? item.dependencies.map(d => Number(d)).filter(d => Number.isInteger(d) && d > 0)
+          : [];
+
+        mapped.push({
+          id: mapped.length + 1,
+          description,
+          tool: typeof item.tool === 'string' && item.tool.trim() ? item.tool.trim() : 'deep_think_chat',
+          args: { ...context, prompt: description },
+          dependencies: deps,
+          parallelGroup: item.canParallelize ? 0 : mapped.length,
+          priority: mapped.length + 1
+        });
+      }
+
+      if (mapped.length > 0) {
+        return mapped.slice(0, DECOMPOSITION_CONFIG.maxSubtasks);
+      }
+      console.error(`[DECOMPOSER] Subtask reply contained no usable entries ${JSON.stringify(list).slice(0, 160)} (attempt ${attempt}/${maxAttempts})`);
     }
+
+    console.error('[DECOMPOSER] Model-based decomposition unavailable — using pattern-based fallback.');
+    return null;
   }
   
   extractTaskPatterns(task) {
@@ -353,7 +426,8 @@ Return ONLY the JSON array, no other text.
     for (const subtask of subtasks) {
       graph.set(subtask.id, {
         subtask,
-        dependsOn: new Set(subtask.dependencies),
+        // `new Set(undefined)` throws; dependencies come from model output.
+        dependsOn: new Set(Array.isArray(subtask.dependencies) ? subtask.dependencies : []),
         requiredBy: new Set()
       });
     }

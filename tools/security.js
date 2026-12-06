@@ -100,4 +100,14 @@ export const securityTools = [
       required: ["projectPath", "cacheType", "useCase"],
     },
   },
+  {
+    name: "security_capabilities",
+    description:
+      "Describe what the security tools actually do and do not do (real scanners vs. heuristics, network access, what needs a build or a lockfile).",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: []
+    }
+  },
 ];

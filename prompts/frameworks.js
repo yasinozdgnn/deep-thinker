@@ -29,11 +29,35 @@ export const ANGULAR_EXPERT_RULES = `ANGULAR EXPERT RULES (Strict Compliance):
 - Reactive: Use RxJS and async pipe.
 - TEST PROTOCOL: Analyze 'ng test' (Karma/Jest) output. Check for dependency injection errors.`;
 
+/**
+ * Coerce a tech stack into a clean list of non-empty strings.
+ *
+ * BUG FIX: `stack.map(s => s.toLowerCase())` threw `TypeError: s.toLowerCase is not a
+ * function` when the model returned entries like `{ "name": "React" }`, `null` or `{ }`
+ * (blueprint validation only checked that tech_stack was an array, not what was in it).
+ */
+export function normalizeTechStack(stack = []) {
+  const list = Array.isArray(stack) ? stack : (typeof stack === 'string' ? stack.split(',') : []);
+  return list
+    .map(entry => {
+      if (typeof entry === 'string') return entry.trim();
+      if (entry === null || entry === undefined) return '';
+      if (typeof entry === 'object') {
+        const named = entry.name || entry.tech || entry.title || entry.language || entry.framework || entry.stack;
+        if (typeof named === 'string') return named.trim();
+        return '';
+      }
+      return String(entry).trim();
+    })
+    .filter(Boolean);
+}
+
 export function getFrameworkRules(stack = []) {
-  if (!stack || stack.length === 0) return VANILLA_EXPERT_RULES;
+  const normalizedStack = normalizeTechStack(stack);
+  if (normalizedStack.length === 0) return VANILLA_EXPERT_RULES;
 
   const detectedRules = [];
-  const lowerStack = stack.map(s => s.toLowerCase());
+  const lowerStack = normalizedStack.map(s => s.toLowerCase());
 
   // Check for specialized hardcoded rules first
   if (lowerStack.some(s => s.includes('react'))) detectedRules.push(REACT_EXPERT_RULES);
@@ -42,7 +66,7 @@ export function getFrameworkRules(stack = []) {
   if (lowerStack.some(s => s.includes('node') || s.includes('express'))) detectedRules.push(NODE_EXPERT_RULES);
 
   // DYNAMIC EXPERTISE INJECTION
-  const unknownStacks = stack.filter(s => {
+  const unknownStacks = normalizedStack.filter(s => {
       const ls = s.toLowerCase();
       return !['react', 'laravel', 'angular', 'node', 'express', 'js', 'javascript', 'html', 'css', 'php'].some(known => ls.includes(known));
   });

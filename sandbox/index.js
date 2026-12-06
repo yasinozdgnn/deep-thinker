@@ -4,92 +4,130 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import { generateUUID } from '../config.js';
 
+/**
+ * Execution sandbox.
+ *
+ * What it actually guarantees (do not overstate this in docs):
+ *  - the process runs in its own directory,
+ *  - it is killed with SIGTERM and then SIGKILL after a grace period,
+ *  - the kill targets the whole process group, so grandchildren die too,
+ *  - the promise always settles, even if the child ignores SIGTERM or a grandchild
+ *    keeps the stdio pipe open,
+ *  - the parent environment is NOT inherited (no API keys leak into generated code),
+ *  - output is capped and the truncation is visible in the result.
+ *
+ * What it does NOT guarantee: filesystem or network isolation. Node has no built-in
+ * namespace isolation; that needs a container or `--experimental-permission`. The
+ * class says so out loud instead of pretending.
+ */
 export class SandboxManager {
   constructor(config = {}) {
     this.config = {
       timeout: 5000,
-      maxBuffer: 1024 * 1024, // 1MB
+      maxBuffer: 1024 * 1024,
+      killGraceMs: 1000,
       tempDir: path.join(os.tmpdir(), 'deep-thinker-sandbox'),
-      ...config
+      inheritEnv: false,
+      ...config,
     };
   }
-  
+
   log(message) {
-    console.error(`[SANDBOX] ${message}`);
+    if (process.env.DEEP_THINKER_DEBUG) console.error(`[SANDBOX] ${message}`);
   }
 
   async initialize() {
+    await fs.mkdir(this.config.tempDir, { recursive: true });
+  }
+
+  /** Remove leftover run directories from previous crashed runs. */
+  async sweep(olderThanMs = 60 * 60 * 1000) {
+    let entries;
     try {
-      await fs.mkdir(this.config.tempDir, { recursive: true });
-    } catch (error) {
-      console.error('Failed to init sandbox dir:', error);
+      entries = await fs.readdir(this.config.tempDir);
+    } catch {
+      return 0;
     }
+    let removed = 0;
+    const now = Date.now();
+    for (const entry of entries) {
+      const full = path.join(this.config.tempDir, entry);
+      try {
+        const stat = await fs.stat(full);
+        if (now - stat.mtimeMs > olderThanMs) {
+          await fs.rm(full, { recursive: true, force: true });
+          removed++;
+        }
+      } catch {
+        // Ignore.
+      }
+    }
+    return removed;
   }
 
   async execute(code, language = 'javascript', dependencies = []) {
+    if (typeof code !== 'string' || code.trim() === '') {
+      return { success: false, error: 'No code provided', stdout: '', stderr: '', executionTime: 0 };
+    }
+
     await this.initialize();
-    
-    const runId = generateUUID();
-    const workDir = path.join(this.config.tempDir, runId);
-    
+    const workDir = path.join(this.config.tempDir, generateUUID());
+
     try {
       await fs.mkdir(workDir, { recursive: true });
-      
       const { fileName, command, args } = this.getLanguageConfig(language);
       const filePath = path.join(workDir, fileName);
-      
-      await fs.writeFile(filePath, code);
+      await fs.writeFile(filePath, code, 'utf-8');
 
-      // Handle dependencies (Node.js only for MVP)
-      if (dependencies.length > 0 && language === 'javascript') {
-        // In a real scenario, we'd npm install here, but that's slow.
-        // For MVP, we'll assume global or project-local deps, or just mock them.
-        // Or create a package.json
+      if (dependencies.length > 0) {
+        this.log(`dependencies requested (${dependencies.join(', ')}) — not installed; sandbox has no package manager access`);
       }
 
       return await this.runProcess(command, [...args, filePath], workDir);
-      
     } catch (error) {
       return {
         success: false,
         error: error.message,
         stdout: '',
         stderr: error.message,
-        executionTime: 0
+        executionTime: 0,
       };
     } finally {
-      // Cleanup
       try {
         await fs.rm(workDir, { recursive: true, force: true });
-      } catch {}
+      } catch {
+        this.log(`cleanup failed for ${workDir}`);
+      }
     }
   }
 
   async executeCommand(command, args = [], workspaceDir) {
-    // SECURITY: Ensure workspaceDir exists
+    if (!command || typeof command !== 'string') {
+      throw new Error('executeCommand requires a command');
+    }
     try {
       await fs.access(workspaceDir);
-    } catch (e) {
+    } catch {
       throw new Error(`Workspace directory does not exist: ${workspaceDir}`);
     }
-
-    this.log(`🚀 Executing command in workspace: ${command} ${args.join(' ')}`);
+    this.log(`executing ${command} ${args.join(' ')}`);
     return await this.runProcess(command, args, workspaceDir);
   }
 
   getLanguageConfig(language) {
-    switch (language.toLowerCase()) {
+    const lang = String(language || '').toLowerCase();
+    switch (lang) {
       case 'javascript':
       case 'js':
       case 'node':
-        return { fileName: 'script.js', command: 'node', args: [] };
-      case 'python':
-      case 'py':
-        return { fileName: 'script.py', command: 'python', args: [] };
+      case 'mjs':
+        return { fileName: 'script.mjs', command: 'node', args: [] };
       case 'typescript':
       case 'ts':
-        // Requires ts-node or compilation. Using node loader for now if supported.
-        return { fileName: 'script.ts', command: 'npx', args: ['ts-node'] };
+        return { fileName: 'script.ts', command: 'npx', args: ['--no-install', 'tsx'] };
+      case 'python':
+      case 'py':
+        return { fileName: 'script.py', command: process.env.PYTHON_BIN || 'python3', args: [] };
       case 'bash':
       case 'sh':
         return { fileName: 'script.sh', command: 'bash', args: [] };
@@ -99,8 +137,20 @@ export class SandboxManager {
       case 'golang':
         return { fileName: 'main.go', command: 'go', args: ['run'] };
       default:
-        throw new Error(`Unsupported language: ${language}`);
+        throw new Error(`Unsupported language: ${language}. Supported: javascript, typescript, python, bash, php, go`);
     }
+  }
+
+  /** Minimal environment: no secrets from the parent process are forwarded. */
+  buildEnv() {
+    if (this.config.inheritEnv) return { ...process.env };
+    return {
+      PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+      HOME: os.tmpdir(),
+      LANG: process.env.LANG || 'en_US.UTF-8',
+      NODE_OPTIONS: '',
+      // Deliberately NOT forwarded: any *_API_KEY, *_TOKEN, *_SECRET, AWS_*, etc.
+    };
   }
 
   runProcess(command, args, cwd) {
@@ -108,65 +158,97 @@ export class SandboxManager {
       const startTime = Date.now();
       let stdout = '';
       let stderr = '';
-      let timedOut = false;
+      let settled = false;
+      let killedForTimeout = false;
+      let killTimer = null;
 
-      const child = spawn(command, args, {
-        cwd,
-        env: { ...process.env, PATH: process.env.PATH }, // Inherit basic env
-        stdio: ['ignore', 'pipe', 'pipe']
-      });
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        if (killTimer) clearTimeout(killTimer);
+        resolve({ ...payload, executionTime: Date.now() - startTime });
+      };
 
-      // Timeout logic
+      const truncate = (text) =>
+        text.length > this.config.maxBuffer
+          ? `${text.slice(0, this.config.maxBuffer)}\n[... output truncated at ${this.config.maxBuffer} chars]`
+          : text;
+
+      let child;
+      try {
+        child = spawn(command, args, {
+          cwd,
+          env: this.buildEnv(),
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: true, // own process group => grandchildren can be killed
+          windowsHide: true,
+        });
+      } catch (error) {
+        resolve({ success: false, error: error.message, stdout: '', stderr: error.message, exitCode: null, executionTime: 0 });
+        return;
+      }
+
+      const killTree = (signal) => {
+        try {
+          if (child.pid) process.kill(-child.pid, signal);
+          else child.kill(signal);
+        } catch {
+          try { child.kill(signal); } catch { /* already gone */ }
+        }
+      };
+
       const timeoutId = setTimeout(() => {
-        timedOut = true;
-        child.kill();
+        killedForTimeout = true;
+        killTree('SIGTERM');
+        killTimer = setTimeout(() => {
+          killTree('SIGKILL');
+          // Do not wait forever for 'close': a grandchild may still hold the pipe.
+          finish({
+            success: false,
+            error: `Execution timed out after ${this.config.timeout}ms`,
+            stdout: truncate(stdout),
+            stderr: truncate(`${stderr}\n[Error: execution timed out]`),
+            exitCode: null,
+            timedOut: true,
+          });
+        }, this.config.killGraceMs);
       }, this.config.timeout);
 
-      child.stdout.on('data', (data) => {
-        if (stdout.length < this.config.maxBuffer) {
-          stdout += data.toString();
-        }
+      child.stdout?.on('data', (data) => {
+        if (stdout.length < this.config.maxBuffer * 2) stdout += data.toString();
       });
-
-      child.stderr.on('data', (data) => {
-        if (stderr.length < this.config.maxBuffer) {
-          stderr += data.toString();
-        }
+      child.stderr?.on('data', (data) => {
+        if (stderr.length < this.config.maxBuffer * 2) stderr += data.toString();
       });
 
       child.on('close', (code) => {
-        clearTimeout(timeoutId);
-        const executionTime = Date.now() - startTime;
-        
-        if (timedOut) {
-          resolve({
+        if (killedForTimeout) {
+          finish({
             success: false,
-            error: 'Execution timed out',
-            stdout,
-            stderr: stderr + '\n[Error: Execution timed out]',
-            exitCode: null,
-            executionTime
-          });
-        } else {
-          resolve({
-            success: code === 0,
-            stdout,
-            stderr,
+            error: `Execution timed out after ${this.config.timeout}ms`,
+            stdout: truncate(stdout),
+            stderr: truncate(`${stderr}\n[Error: execution timed out]`),
             exitCode: code,
-            executionTime
+            timedOut: true,
           });
+          return;
         }
+        finish({
+          success: code === 0,
+          stdout: truncate(stdout),
+          stderr: truncate(stderr),
+          exitCode: code,
+        });
       });
-      
-      child.on('error', (err) => {
-        clearTimeout(timeoutId);
-        resolve({
+
+      child.on('error', (error) => {
+        finish({
           success: false,
-          error: err.message,
-          stdout,
-          stderr: stderr + `\n[spawn error]: ${err.message}`,
+          error: error.message,
+          stdout: truncate(stdout),
+          stderr: truncate(`${stderr}\n[spawn error]: ${error.message}`),
           exitCode: null,
-          executionTime: Date.now() - startTime
         });
       });
     });

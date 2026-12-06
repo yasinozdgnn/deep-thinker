@@ -1,91 +1,88 @@
 /**
- * ZEN API Provider
- * Base URL: https://opencode.ai/zen/v1
+ * OpenCode Zen provider (free tier models).
+ * Zen returns 401 `api_key_expired` when the console key ages out — that is surfaced
+ * as a clear, actionable error instead of a generic failure.
  */
+import { getProviderKey, getProviderBaseUrl, getModel, getTimeout, getMaxTokens } from '../env.js';
+import { readSseStream } from './go.js';
+
 export async function callZenRaw(prompt, options = {}) {
-  // Load .env if not already loaded
-  if (!process.env.ZEN_API_KEY) {
-    const { default: dotenv } = await import('dotenv');
-    const path = await import('path');
-    const { fileURLToPath } = await import('url');
-    const __dirname = path.dirname(fileURLToPath(import.meta.url));
-    dotenv.config({ path: path.join(__dirname, '../../.env'), quiet: true });
+  const apiKey = options.apiKey || getProviderKey('zen');
+  if (!apiKey) {
+    throw new Error(
+      'No OpenCode Zen API key. Set ZEN_API_KEY (or OPENCODE_ZEN_API_KEY) in .env — free keys at https://opencode.ai/console'
+    );
   }
 
-  const { 
-    model = process.env.ZEN_MODEL || 'deepseek-v4-flash-free',
-    useSystemPrompt = true,
-    systemPrompt = ''
-  } = options;
-
-  const ZEN_API_KEY = (process.env.ZEN_API_KEY || '').trim();
-  if (!ZEN_API_KEY) {
-    throw new Error('ZEN_API_KEY environment variable is not set!');
-  }
-
-  const BASE_URL = process.env.ZEN_API_URL || 'https://opencode.ai/zen/v1';
+  const model = options.model || getModel('zen');
+  const baseUrl = options.baseUrl || getProviderBaseUrl('zen');
   const messages = [];
-
-  if (useSystemPrompt && systemPrompt) {
-    messages.push({ role: 'system', content: systemPrompt });
-  }
+  if (options.systemPrompt) messages.push({ role: 'system', content: options.systemPrompt });
   messages.push({ role: 'user', content: prompt });
 
-  console.error(`[ZEN API] Sending request to ${model}... (Prompt length: ${(prompt || '').length})`);
-
   const { default: axios } = await import('axios');
-  const startTime = Date.now();
   const MAX_RETRIES = 3;
+  let lastError;
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     try {
       const response = await axios.post(
-        `${BASE_URL}/chat/completions`,
-        { model, messages, max_tokens: options.maxTokens || undefined },
+        `${baseUrl}/chat/completions`,
+        { model, messages, max_tokens: options.maxTokens || getMaxTokens() },
         {
-          headers: {
-            'Authorization': `Bearer ${ZEN_API_KEY}`,
-            'Content-Type': 'application/json'
-          },
-          timeout: options.timeout || parseInt(process.env.ZEN_API_TIMEOUT || '300000')
+          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+          timeout: options.timeout || getTimeout(),
         }
       );
-
-      console.error(`[ZEN API] Response received in ${(Date.now() - startTime) / 1000}s`);
       return response.data;
     } catch (error) {
-      const duration = (Date.now() - startTime) / 1000;
-      let errorType = 'Unknown Error';
-      let shouldRetry = false;
+      lastError = error;
+      const status = error.response?.status;
+      const body = error.response?.data;
+      const code = body?.error?.code || body?.error?.type;
 
-      if (error.response) {
-        if (error.response.status >= 500 && error.response.status < 600) {
-          shouldRetry = true;
-          errorType = `Server Error (${error.response.status})`;
-        } else {
-          errorType = `Client Error (${error.response.status}) - ${JSON.stringify(error.response.data).substring(0, 200)}`;
-        }
-      } else if (error.code === 'ECONNABORTED' || error.message?.includes('timeout')) {
-        // Timeout da retry yapılsın — free API bazen yavaş olabiliyor
-        shouldRetry = attempt < MAX_RETRIES;
-        errorType = error.message;
-      } else {
-        errorType = error.message;
+      if (status === 401) {
+        const hint = code === 'api_key_expired'
+          ? 'The Zen key has expired — create a new one at https://opencode.ai/console and replace ZEN_API_KEY.'
+          : body?.error?.message || 'unauthorized';
+        throw new Error(`OpenCode Zen rejected the key (401): ${hint}`);
       }
-
-      console.error(`🔴 ZEN API Attempt ${attempt}/${MAX_RETRIES} Failed (${errorType}) after ${duration}s`);
-
-      if (shouldRetry && attempt < MAX_RETRIES) {
-        await new Promise(resolve => setTimeout(resolve, 2000));
-        continue;
-      }
-
-      throw error;
+      const retryable = status === 429 || (status >= 500 && status < 600) || error.code === 'ECONNABORTED';
+      if (!retryable || attempt === MAX_RETRIES) break;
+      await new Promise((r) => setTimeout(r, 1000 * attempt));
     }
   }
+
+  const status = lastError?.response?.status;
+  const body = lastError?.response?.data;
+  const detail = body ? JSON.stringify(body).slice(0, 300) : lastError?.message;
+  throw new Error(`Zen API request failed${status ? ` (${status})` : ''}: ${detail}`);
 }
 
 export async function callZen(prompt, options = {}) {
   const data = await callZenRaw(prompt, options);
-  return data.choices[0].message.content;
+  return data?.choices?.[0]?.message?.content ?? '';
+}
+
+export async function callZenStreaming(prompt, onChunk, options = {}) {
+  const apiKey = options.apiKey || getProviderKey('zen');
+  if (!apiKey) throw new Error('No OpenCode Zen API key. Set ZEN_API_KEY in .env');
+
+  const model = options.model || getModel('zen');
+  const baseUrl = options.baseUrl || getProviderBaseUrl('zen');
+  const messages = [];
+  if (options.systemPrompt) messages.push({ role: 'system', content: options.systemPrompt });
+  messages.push({ role: 'user', content: prompt });
+
+  const { default: axios } = await import('axios');
+  const response = await axios.post(
+    `${baseUrl}/chat/completions`,
+    { model, messages, stream: true },
+    {
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      responseType: 'stream',
+      timeout: options.timeout || getTimeout(),
+    }
+  );
+  return readSseStream(response.data, onChunk);
 }

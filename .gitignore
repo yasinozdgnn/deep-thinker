@@ -4,3 +4,6 @@ node_modules/
 .DS_Store
 .plan/
 .memory/
+.deep-thinker-memory.json
+.deep-thinker-memory.json.tmp
+*.corrupt-*

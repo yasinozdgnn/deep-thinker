@@ -1,88 +1,157 @@
 /**
- * GO (OpenCode Go) API Provider
- * Base URL: https://opencode.ai/zen/go/v1
- * 
- * OpenCode Go provides access to paid/pro models:
- * - minimax-m3, minimax-m2.7, minimax-m2.5, minimax-m3-free (ended)
- * - kimi-k2.6, kimi-k2.5
- * - glm-5.1, glm-5
- * - deepseek-v4-pro, deepseek-v4-flash
- * - qwen3.7-max, qwen3.7-plus, qwen3.6-plus, qwen3.5-plus
- * - mimo-v2-pro, mimo-v2-omni, mimo-v2.5-pro, mimo-v2.5
- * - hy3-preview
+ * OpenCode Go provider.
+ *
+ * The Go endpoint rejects requests without a session header:
+ *   400 {"type":"error","error":{"type":"MissingSessionID", ...}}
+ * `x-opencode-session` (alias `x-session-id`) is required for the request to be
+ * routed. Verified live: 200 with the header, 400 without it.
  */
-export async function callGoRaw(prompt, options = {}) {
-  // Load .env if not already loaded
-  if (!process.env.ZEN_API_KEY) {
-    const { default: dotenv } = await import('dotenv');
-    const path = await import('path');
-    const { fileURLToPath } = await import('url');
-    const __dirname = path.dirname(fileURLToPath(import.meta.url));
-    dotenv.config({ path: path.join(__dirname, '../../.env'), quiet: true });
+import { getProviderKey, getProviderBaseUrl, getModel, getTimeout, getMaxTokens } from '../env.js';
+
+let sessionId = null;
+
+/** One stable session id per process, so follow-up calls stay in the same route. */
+export function getSessionId() {
+  if (!sessionId) {
+    const crypto = globalThis.crypto;
+    const uuid = crypto?.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    sessionId = `deep-thinker-${uuid}`;
   }
-
-  const {
-    model = process.env.GO_MODEL || 'minimax-m3',
-    useSystemPrompt = true,
-    systemPrompt = '',
-    maxTokens = process.env.GO_MAX_TOKENS ? parseInt(process.env.GO_MAX_TOKENS) : 4096,
-    temperature = process.env.GO_TEMPERATURE ? parseFloat(process.env.GO_TEMPERATURE) : 0.7,
-    timeout = parseInt(process.env.ZEN_API_TIMEOUT || '300000')
-  } = options;
-
-  const ZEN_API_KEY = (process.env.ZEN_API_KEY || '').trim();
-  if (!ZEN_API_KEY) {
-    throw new Error('ZEN_API_KEY environment variable is not set! (required for GO API)');
-  }
-
-  const { default: axios } = await import('axios');
-  const GO_BASE = process.env.GO_API_BASE || 'https://opencode.ai/zen/go/v1';
-  const GO_MODEL = process.env.GO_MODEL || model;
-
-  const messages = [];
-  if (useSystemPrompt && systemPrompt) {
-    messages.push({ role: 'system', content: systemPrompt });
-  }
-  messages.push({ role: 'user', content: prompt });
-
-  const safePrompt = (prompt || '').substring(0, 100);
-  console.error(`[GO API] Sending request to ${GO_MODEL}... (Prompt length: ${(prompt || '').length})`);
-  const startTime = Date.now();
-
-  try {
-    const response = await axios.post(
-      `${GO_BASE}/chat/completions`,
-      {
-        model: GO_MODEL,
-        messages,
-        max_tokens: maxTokens,
-        temperature
-      },
-      {
-        headers: {
-          Authorization: `Bearer ${ZEN_API_KEY}`,
-          'Content-Type': 'application/json'
-        },
-        timeout
-      }
-    );
-    console.error(`[GO API] Response received in ${(Date.now() - startTime) / 1000}s`);
-    return response.data;
-  } catch (error) {
-    const duration = (Date.now() - startTime) / 1000;
-    if (error.response) {
-      console.error(`🔴 GO API Error (${error.response.status}) after ${duration}s:`, 
-        JSON.stringify(error.response.data || error.message).substring(0, 200));
-      throw new Error(`GO API: ${error.response.status} - ${JSON.stringify(error.response.data || error.message)}`);
-    }
-    throw error;
-  }
+  return sessionId;
 }
 
-/**
- * Simplified GO call - returns just the text
- */
+export function resetSessionId() {
+  sessionId = null;
+}
+
+function sessionHeaders() {
+  return { 'x-opencode-session': getSessionId() };
+}
+
+export async function callGoRaw(prompt, options = {}) {
+  const apiKey = options.apiKey || getProviderKey('go');
+  if (!apiKey) {
+    throw new Error(
+      'No OpenCode Go API key. Set GO_API_KEY (or OPENCODE_GO_API_KEY) in .env — keys are created at https://opencode.ai/console'
+    );
+  }
+
+  const model = options.model || getModel('go');
+  const baseUrl = options.baseUrl || getProviderBaseUrl('go');
+  const timeout = options.timeout || getTimeout();
+  const maxTokens = options.maxTokens || (process.env.GO_MAX_TOKENS ? parseInt(process.env.GO_MAX_TOKENS, 10) : getMaxTokens());
+  const temperature = options.temperature ?? (process.env.GO_TEMPERATURE ? parseFloat(process.env.GO_TEMPERATURE) : 0.7);
+
+  const messages = [];
+  if (options.systemPrompt) messages.push({ role: 'system', content: options.systemPrompt });
+  messages.push({ role: 'user', content: prompt });
+
+  const { default: axios } = await import('axios');
+  const MAX_RETRIES = 3;
+  let lastError;
+
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      const response = await axios.post(
+        `${baseUrl}/chat/completions`,
+        { model, messages, max_tokens: maxTokens, temperature },
+        {
+          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', ...sessionHeaders() },
+          timeout,
+        }
+      );
+      return response.data;
+    } catch (error) {
+      lastError = error;
+      const status = error.response?.status;
+      const body = error.response?.data;
+      const retryable = status === 429 || (status >= 500 && status < 600) || error.code === 'ECONNABORTED';
+
+      if (status === 401) {
+        const detail = body?.error?.message || body?.error || 'unauthorized';
+        throw new Error(`OpenCode Go rejected the key (401): ${detail}. Check GO_API_KEY in .env.`);
+      }
+      if (status === 400 && JSON.stringify(body || '').includes('MissingSessionID')) {
+        // Should not happen with the header above; surface it rather than looping.
+        throw new Error('OpenCode Go requires a session header (x-opencode-session). Report this as a bug.');
+      }
+      if (!retryable || attempt === MAX_RETRIES) break;
+      await new Promise((r) => setTimeout(r, 1000 * attempt));
+    }
+  }
+
+  const status = lastError?.response?.status;
+  const body = lastError?.response?.data;
+  const detail = body ? JSON.stringify(body).slice(0, 300) : lastError?.message;
+  throw new Error(`Go API request failed${status ? ` (${status})` : ''}: ${detail}`);
+}
+
 export async function callGo(prompt, options = {}) {
   const data = await callGoRaw(prompt, options);
-  return data.choices[0]?.message?.content || '';
+  return data?.choices?.[0]?.message?.content ?? '';
+}
+
+export async function callGoStreaming(prompt, onChunk, options = {}) {
+  const apiKey = options.apiKey || getProviderKey('go');
+  if (!apiKey) throw new Error('No OpenCode Go API key. Set GO_API_KEY in .env');
+
+  const model = options.model || getModel('go');
+  const baseUrl = options.baseUrl || getProviderBaseUrl('go');
+  const messages = [];
+  if (options.systemPrompt) messages.push({ role: 'system', content: options.systemPrompt });
+  messages.push({ role: 'user', content: prompt });
+
+  const { default: axios } = await import('axios');
+  const response = await axios.post(
+    `${baseUrl}/chat/completions`,
+    { model, messages, stream: true },
+    {
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', ...sessionHeaders() },
+      responseType: 'stream',
+      timeout: options.timeout || getTimeout(),
+    }
+  );
+
+  return readSseStream(response.data, onChunk);
+}
+
+/** Shared SSE reader: buffers partial lines, tolerates malformed chunks. */
+export function readSseStream(stream, onChunk) {
+  return new Promise((resolve, reject) => {
+    let buffer = '';
+    let thinking = '';
+    let content = '';
+
+    stream.on('data', (chunk) => {
+      buffer += chunk.toString();
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line || !line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (payload === '[DONE]') continue;
+        let data;
+        try {
+          data = JSON.parse(payload);
+        } catch {
+          continue;
+        }
+        const delta = data?.choices?.[0]?.delta || {};
+        const reasoning = delta.reasoning_content || delta.reasoning || delta.thinking || '';
+        const text = delta.content || '';
+        if (reasoning) {
+          thinking += reasoning;
+          onChunk?.({ type: 'reasoning', chunk: reasoning });
+        }
+        if (text) {
+          content += text;
+          onChunk?.({ type: 'content', chunk: text });
+        }
+      }
+    });
+
+    stream.on('end', () => resolve({ thinking, content }));
+    stream.on('error', reject);
+  });
 }

@@ -96,20 +96,33 @@ export class MiniAgent {
   }
   
   async executeTask(task, toolExecutor) {
+    // BUG FIX: the timeout timer was never cleared, so the Node event loop stayed alive
+    // for `agentTimeout` (default 300s) AFTER the task finished — measured 4005ms for a
+    // 1ms task with a 4000ms config, and the process "hung" at exit.
+    let timer = null;
     const timeoutPromise = new Promise((_, reject) => {
-      setTimeout(() => {
+      timer = setTimeout(() => {
         reject(new Error(`Task ${task.id} timed out after ${this.config.agentTimeout}ms`));
       }, this.config.agentTimeout);
+      // Do not hold the event loop open on our own account.
+      if (timer && typeof timer.unref === 'function') timer.unref();
     });
-    
-    const executionPromise = toolExecutor(task.tool, {
+
+    const executionPromise = Promise.resolve().then(() => toolExecutor(task.tool, {
       ...task.args,
       prompt: task.description,
       _agentId: this.id,
       _taskId: task.id
-    });
-    
-    return Promise.race([executionPromise, timeoutPromise]);
+    }));
+    // If the timeout wins the race, the losing promise may still reject later; without a
+    // handler that surfaces as an unhandled rejection and crashes the process.
+    executionPromise.catch(() => {});
+
+    try {
+      return await Promise.race([executionPromise, timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
   
   shouldRetry(error, attempt) {
@@ -167,12 +180,16 @@ export class AgentPool {
   
   async executeParallel(tasks, toolExecutor) {
     this.isRunning = true;
-    this.taskQueue = [...tasks];
+    const list = Array.isArray(tasks) ? tasks : [];
+    // BUG FIX: results were pushed in COMPLETION order and callers assumed they matched
+    // the input order (AgentCoordinator did `allResults.slice(-subtasks.length)` and mapped
+    // them onto the group). Results are now written to their input index.
+    this.taskQueue = list.map((task, index) => ({ task, index }));
     this.completedTasks = [];
     this.failedTasks = [];
     
     const startTime = Date.now();
-    const results = [];
+    const results = new Array(list.length).fill(null);
     
     const executeNext = async () => {
       while (this.taskQueue.length > 0 && this.isRunning) {
@@ -181,15 +198,16 @@ export class AgentPool {
           continue;
         }
         
-        const task = this.taskQueue.shift();
-        if (!task) break;
+        const item = this.taskQueue.shift();
+        if (!item) break;
+        const { task, index } = item;
         
         this.activeCount++;
         const agent = this.getOrCreateAgent();
         
         try {
           const result = await agent.execute(task, toolExecutor);
-          results.push(result);
+          results[index] = result;
           
           if (result.success) {
             this.completedTasks.push(result);
@@ -204,7 +222,7 @@ export class AgentPool {
     };
     
     const workers = [];
-    const workerCount = Math.min(this.maxAgents, tasks.length);
+    const workerCount = Math.min(this.maxAgents, list.length);
     
     for (let i = 0; i < workerCount; i++) {
       workers.push(executeNext());
@@ -213,14 +231,16 @@ export class AgentPool {
     await Promise.all(workers);
     this.isRunning = false;
     
+    const orderedResults = results.filter(Boolean);
+
     return {
-      totalTasks: tasks.length,
+      totalTasks: list.length,
       completed: this.completedTasks.length,
       failed: this.failedTasks.length,
-      results,
+      results: orderedResults,
       executionTime: Date.now() - startTime,
-      avgTimePerTask: results.length > 0 
-        ? results.reduce((sum, r) => sum + r.executionTime, 0) / results.length 
+      avgTimePerTask: orderedResults.length > 0 
+        ? orderedResults.reduce((sum, r) => sum + r.executionTime, 0) / orderedResults.length 
         : 0
     };
   }
@@ -302,40 +322,67 @@ export class AgentCoordinator {
     };
     
     const allResults = [];
+    const subtaskList = Array.isArray(decomposedTask?.subtasks) ? decomposedTask.subtasks : [];
     const subtaskMap = new Map(
-      decomposedTask.subtasks.map(s => [s.id, s])
+      subtaskList.map(s => [s.id, s])
     );
     
-    const executionPlan = decomposedTask.executionPlan || decomposedTask.parallelGroups;
-    const groups = executionPlan.groups || decomposedTask.parallelGroups;
+    const executionPlan = decomposedTask?.executionPlan || null;
+    let groups = Array.isArray(executionPlan?.groups) ? executionPlan.groups : null;
+    if (!groups) {
+      // Legacy/other shape: parallelGroups is already an array of groups of ids.
+      groups = Array.isArray(decomposedTask?.parallelGroups) ? decomposedTask.parallelGroups : [];
+    }
+    if (groups.length === 0 && subtaskList.length > 0) {
+      // Do not silently execute nothing: fall back to a single group with every subtask.
+      console.warn('[AGENT] executionPlan carried no groups — executing all subtasks as one group.');
+      groups = [subtaskList.map(s => s.id)];
+    }
     
     try {
       for (let i = 0; i < groups.length; i++) {
         const group = groups[i];
-        const subtaskIds = group.subtaskIds || group;
+        const subtaskIds = Array.isArray(group?.subtaskIds)
+          ? group.subtaskIds
+          : (Array.isArray(group) ? group : null);
+
+        if (!subtaskIds) {
+          throw new Error(`Execution group ${i + 1} has no subtaskIds array (got ${JSON.stringify(group)?.slice(0, 120)}). The executionPlan contract is broken.`);
+        }
+
+        const knownIds = [...subtaskMap.keys()];
+        const missingIds = subtaskIds.filter(id => !subtaskMap.has(id));
         const subtasks = subtaskIds.map(id => subtaskMap.get(id)).filter(Boolean);
         
-        if (subtasks.length === 0) continue;
+        // BUG FIX: this used to `continue`. A group whose ids matched no subtask therefore
+        // produced a "completed" execution that ran ZERO subtasks (the `[[0]]` vs id `1`
+        // contract bug). An empty group is now an error, not a silent skip.
+        if (subtasks.length === 0) {
+          throw new Error(`Execution group ${i + 1} resolved to ZERO subtasks (group ids: ${JSON.stringify(subtaskIds)}, known subtask ids: ${JSON.stringify(knownIds)}). Refusing to report success for work that never ran.`);
+        }
+        if (missingIds.length > 0) {
+          throw new Error(`Execution group ${i + 1} references unknown subtask id(s) ${JSON.stringify(missingIds)} (known ids: ${JSON.stringify(knownIds)}). The decomposition/executionPlan contract is broken.`);
+        }
         
+        let groupResults;
         if (subtasks.length === 1) {
           const agent = new MiniAgent();
           const result = await agent.execute(subtasks[0], this.toolExecutor);
-          allResults.push(result);
-          
-          if (!result.success && !decomposedTask.continueOnError) {
-            break;
-          }
+          groupResults = [result];
         } else {
           const poolResult = await this.pool.executeParallel(subtasks, this.toolExecutor);
-          allResults.push(...poolResult.results);
-          
-          const hasFailure = poolResult.results.some(r => !r.success);
-          if (hasFailure && !decomposedTask.continueOnError) {
-            break;
-          }
+          groupResults = poolResult.results;
         }
+        allResults.push(...groupResults);
+
+        // Explicit per-group mapping — no more `allResults.slice(-subtasks.length)`, which
+        // broke as soon as a group produced a different number of results than expected.
+        await this.recordGroupProgress(executionId, i, groupResults);
         
-        await this.recordGroupProgress(executionId, i, allResults.slice(-subtasks.length));
+        const hasFailure = groupResults.some(r => !r.success);
+        if (hasFailure && !decomposedTask.continueOnError) {
+          break;
+        }
       }
       
       this.currentExecution.status = 'completed';
@@ -364,6 +411,8 @@ export class AgentCoordinator {
       taskId: decomposedTask.taskId,
       originalTask: decomposedTask.originalTask,
       status: this.currentExecution.status,
+      // A failed orchestration must be visible in the result, not only in the log.
+      error: this.currentExecution.error || null,
       results: allResults,
       summary,
       executionTime: this.currentExecution.endTime - startTime
@@ -371,19 +420,21 @@ export class AgentCoordinator {
   }
   
   synthesizeResults(results, decomposedTask) {
-    const successful = results.filter(r => r.success);
-    const failed = results.filter(r => !r.success);
+    const list = Array.isArray(results) ? results : [];
+    const successful = list.filter(r => r.success);
+    const failed = list.filter(r => !r.success);
     
     return {
-      totalSubtasks: decomposedTask.subtasks.length,
+      totalSubtasks: Array.isArray(decomposedTask?.subtasks) ? decomposedTask.subtasks.length : 0,
+      attempted: list.length,
       completed: successful.length,
       failed: failed.length,
-      successRate: results.length > 0 
-        ? (successful.length / results.length * 100).toFixed(1) + '%' 
+      successRate: list.length > 0 
+        ? (successful.length / list.length * 100).toFixed(1) + '%' 
         : '0%',
-      totalRetries: results.reduce((sum, r) => sum + (r.retries || 0), 0),
-      avgExecutionTime: results.length > 0 
-        ? Math.round(results.reduce((sum, r) => sum + r.executionTime, 0) / results.length) 
+      totalRetries: list.reduce((sum, r) => sum + (r.retries || 0), 0),
+      avgExecutionTime: list.length > 0 
+        ? Math.round(list.reduce((sum, r) => sum + r.executionTime, 0) / list.length) 
         : 0,
       failedTasks: failed.map(f => ({
         taskId: f.taskId,

@@ -350,13 +350,22 @@ export class ValidationEngine {
 }
 
 export class ToolOrchestrator {
-  constructor(projectPath = null, toolExecutor = null) {
+  constructor(projectPath = null, toolExecutor = null, config = {}) {
     this.projectPath = projectPath;
     this.memory = new MemoryManager(projectPath);
     this.toolExecutor = toolExecutor;
     this.circuitBreaker = new CircuitBreaker(ORCHESTRATION_CONFIG.circuitBreakerThreshold);
     this.resourceLock = new ResourceLock();
     this.runningTools = new Map();
+    this.config = {
+      // Human-approval gate for destructive tools. `autoApprove: true` (or
+      // DEEP_THINKER_AUTO_APPROVE=1) records that the caller has already approved them.
+      autoApprove: null,
+      ...config
+    };
+    // Bookkeeping failures (memory/DB writes) are collected here instead of being
+    // reported as tool failures.
+    this.bookkeepingWarnings = [];
   }
   
   setProject(projectPath) {
@@ -372,25 +381,42 @@ export class ToolOrchestrator {
     const workflowId = generateUUID();
     const results = [];
     const startTime = Date.now();
+    const steps = Array.isArray(workflow?.steps) ? workflow.steps : [];
     
-    const executionPlan = this.buildExecutionPlan(workflow.steps);
+    const executionPlan = this.buildExecutionPlan(steps);
     
     for (const batch of executionPlan) {
       const batchResults = await this.executeBatch(batch, workflowId);
       results.push(...batchResults);
       
-      const hasFailure = batchResults.some(r => !r.success && !r.skipped);
+      // `skipped` is no longer treated as a soft success: a blocked approval or an open
+      // circuit breaker means the step did not run, so it must be able to stop the run.
+      const hasFailure = batchResults.some(r => !r.success);
       if (hasFailure && !workflow.continueOnError) {
         break;
       }
     }
     
+    const failed = results.filter(r => !r.success && !r.skipped);
+    const blocked = results.filter(r => r.blocked);
+    const skipped = results.filter(r => r.skipped);
+    
     return {
       workflowId,
-      name: workflow.name,
+      name: workflow?.name,
       results,
       executionTime: Date.now() - startTime,
-      success: results.every(r => r.success || r.skipped)
+      // BUG FIX: `success: results.every(r => r.success || r.skipped)` reported success for
+      // a workflow where EVERY step was skipped (e.g. every destructive tool blocked by the
+      // approval gate). A workflow only succeeds when every step really ran and succeeded.
+      success: results.length > 0 && results.every(r => r.success),
+      counts: {
+        total: results.length,
+        succeeded: results.filter(r => r.success).length,
+        failed: failed.length,
+        skipped: skipped.length,
+        blocked: blocked.length
+      }
     };
   }
   
@@ -432,8 +458,10 @@ export class ToolOrchestrator {
   }
   
   async executeTool(step, workflowId) {
-    const { tool, args = {}, timeout = ORCHESTRATION_CONFIG.toolTimeout } = step;
+    const { tool, args: rawArgs = {}, timeout = ORCHESTRATION_CONFIG.toolTimeout } = step || {};
     const startTime = Date.now();
+    // Strip the approval flags so they never reach the tool implementation.
+    const { approved, _approved, ...args } = (rawArgs && typeof rawArgs === 'object') ? rawArgs : {};
     
     if (this.circuitBreaker.isOpen(tool)) {
       return {
@@ -445,12 +473,16 @@ export class ToolOrchestrator {
       };
     }
     
-    const validation = this.validateToolCall(tool, args);
+    const validation = this.validateToolCall(tool, rawArgs);
     if (!validation.valid) {
       return {
         tool,
         success: false,
-        skipped: true,
+        // An approval block is a failure, not a benign skip — otherwise a workflow where
+        // every step was blocked reported success.
+        skipped: false,
+        blocked: Boolean(validation.requiresApproval),
+        requiresApproval: Boolean(validation.requiresApproval),
         error: validation.reason,
         executionTime: 0
       };
@@ -471,43 +503,34 @@ export class ToolOrchestrator {
     }
     
     try {
-      const result = await this.executeWithTimeout(tool, args, timeout);
-      
-      this.circuitBreaker.recordSuccess(tool);
-      
-      if (this.projectPath) {
-        await this.memory.recordToolExecution(
+      let result;
+      try {
+        result = await this.executeWithTimeout(tool, args, timeout);
+      } catch (error) {
+        const isCircuitOpen = this.circuitBreaker.recordFailure(tool);
+        // BUG FIX: `recordError` inside the catch was unguarded — a failing DB write threw
+        // out of the catch block and lost the original tool error.
+        const bookkeeping = await this._recordErrorSafe(tool, error, { workflowId, ...args });
+        return {
           tool,
-          { workflowId, ...args },
-          true,
-          Date.now() - startTime
-        );
+          success: false,
+          error: error.message,
+          circuitBreakerTripped: isCircuitOpen,
+          bookkeepingWarning: bookkeeping,
+          executionTime: Date.now() - startTime
+        };
       }
-      
+
+      // The tool SUCCEEDED. Everything below is bookkeeping and must not be able to turn a
+      // successful tool call into a failure (it used to trip the circuit breaker).
+      this.circuitBreaker.recordSuccess(tool);
+      const bookkeeping = await this._recordToolExecutionSafe(tool, { workflowId, ...args }, Date.now() - startTime);
+
       return {
         tool,
         success: true,
         result,
-        executionTime: Date.now() - startTime
-      };
-      
-    } catch (error) {
-      const isCircuitOpen = this.circuitBreaker.recordFailure(tool);
-      
-      if (this.projectPath) {
-        await this.memory.recordError(
-          tool,
-          'tool_execution_error',
-          error.message,
-          { workflowId, ...args }
-        );
-      }
-      
-      return {
-        tool,
-        success: false,
-        error: error.message,
-        circuitBreakerTripped: isCircuitOpen,
+        bookkeepingWarning: bookkeeping,
         executionTime: Date.now() - startTime
       };
       
@@ -515,6 +538,33 @@ export class ToolOrchestrator {
       if (lockId) {
         this.resourceLock.release(args.filePath || args.dirPath, lockId);
       }
+    }
+  }
+
+  /** Memory/DB bookkeeping that must never fail the caller. Returns a warning or null. */
+  async _recordToolExecutionSafe(tool, context, executionTime) {
+    if (!this.projectPath) return null;
+    try {
+      await this.memory.recordToolExecution(tool, context, true, executionTime);
+      return null;
+    } catch (error) {
+      const warning = `memory.recordToolExecution failed for ${tool}: ${error.message}`;
+      this.bookkeepingWarnings.push(warning);
+      console.error(`[ORCHESTRATOR] ${warning}`);
+      return warning;
+    }
+  }
+
+  async _recordErrorSafe(tool, error, context) {
+    if (!this.projectPath) return null;
+    try {
+      await this.memory.recordError(tool, 'tool_execution_error', error.message, context);
+      return null;
+    } catch (bookkeepingError) {
+      const warning = `memory.recordError failed for ${tool}: ${bookkeepingError.message}`;
+      this.bookkeepingWarnings.push(warning);
+      console.error(`[ORCHESTRATOR] ${warning}`);
+      return warning;
     }
   }
   
@@ -540,17 +590,38 @@ export class ToolOrchestrator {
     });
   }
   
+  /**
+   * Approval gate for destructive tools.
+   *
+   * BUG FIX: `LEARNING_GUARDRAILS.requireHumanApproval` tools (write_file, refactor_code,
+   * security_scan) could NEVER run — nothing ever set `_approved`, so every call was
+   * rejected and then counted as a "skipped success". There are now two real routes:
+   *   1. pass `{ approved: true }` (or the legacy `{ _approved: true }`) in the step args
+   *   2. opt in for the whole orchestrator: `new ToolOrchestrator(p, exec, { autoApprove: true })`
+   *      or DEEP_THINKER_AUTO_APPROVE=1
+   */
+  isApproved(args = {}) {
+    if (args && (args.approved === true || args._approved === true)) return true;
+    if (this.config.autoApprove === true) return true;
+    const env = String(process.env.DEEP_THINKER_AUTO_APPROVE || '').toLowerCase();
+    return ['1', 'true', 'yes'].includes(env);
+  }
+
   validateToolCall(tool, args) {
     for (const pattern of LEARNING_GUARDRAILS.forbiddenPatterns) {
-      const argsStr = JSON.stringify(args).toLowerCase();
+      const argsStr = JSON.stringify(args || {}).toLowerCase();
       if (argsStr.includes(pattern.toLowerCase())) {
         return { valid: false, reason: `Forbidden pattern: ${pattern}` };
       }
     }
     
     if (LEARNING_GUARDRAILS.requireHumanApproval.includes(tool)) {
-      if (!args._approved) {
-        return { valid: false, reason: `Tool ${tool} requires human approval` };
+      if (!this.isApproved(args || {})) {
+        return {
+          valid: false,
+          requiresApproval: true,
+          reason: `Tool ${tool} requires explicit approval. Pass { approved: true } in the step args, construct the orchestrator with { autoApprove: true }, or set DEEP_THINKER_AUTO_APPROVE=1.`
+        };
       }
     }
     

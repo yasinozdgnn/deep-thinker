@@ -1,190 +1,232 @@
+/**
+ * Architect handlers.
+ *
+ * Two bugs fixed:
+ *   1. `getArchitect(projectPath)` ignored its argument and handed out one process-wide
+ *      singleton, so two projects shared (and overwrote) one blueprint.
+ *   2. A `techStackPreference` was written into `architect.config.defaultTechStack`, which
+ *      is shared state — the preference leaked into every later blueprint in the process.
+ *
+ * Instances are now keyed by resolved project path, and a tech-stack preference is
+ * applied to a fresh per-project agent instead of mutating a shared config.
+ */
 import { ArchitectAgent } from '../agents/architect/index.js';
-import { validateBlueprint, blueprintToSummary } from '../types/blueprint.js';
+import { blueprintToSummary } from '../types/blueprint.js';
+import { getWorkspaceRoot } from '../helpers/index.js';
 
-let activeArchitect = null;
+const architects = new Map();
 
-function getArchitect(projectPath = null) {
-  if (!activeArchitect) {
-    activeArchitect = new ArchitectAgent({
-      useLayeredAnalysis: true,
-      autoSaveArchitectureDoc: true
-    });
-  }
-  return activeArchitect;
+function ok(text) {
+  return { content: [{ type: 'text', text }] };
 }
 
-export async function handleDesignSystem(args) {
+function fail(text) {
+  return { content: [{ type: 'text', text }], isError: true };
+}
+
+/** Keys are resolved, so `./x` and `/root/x` share one architect — but only for that path. */
+function keyOf(projectPath) {
+  return getWorkspaceRoot(projectPath || process.cwd());
+}
+
+function createArchitect(techStack) {
+  const config = { useLayeredAnalysis: true, autoSaveArchitectureDoc: true };
+  if (Array.isArray(techStack) && techStack.length > 0) {
+    // Private copy: never the shared default array.
+    config.defaultTechStack = techStack.map(String);
+  }
+  return new ArchitectAgent(config);
+}
+
+function getArchitect(projectPath = null, techStack = null) {
+  const key = keyOf(projectPath);
+  const hasOverride = Array.isArray(techStack) && techStack.length > 0;
+
+  if (hasOverride || !architects.has(key)) {
+    // Override replaces only that project's agent, so the preference cannot leak.
+    architects.set(key, createArchitect(techStack));
+  }
+  return architects.get(key);
+}
+
+function parseTechStack(value) {
+  if (Array.isArray(value)) return value.map(String).filter(Boolean);
+  if (typeof value === 'string' && value.trim() !== '') {
+    return value.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+  return null;
+}
+
+async function summarizeOrNull(blueprint) {
+  try {
+    return blueprintToSummary(blueprint);
+  } catch (error) {
+    return null;
+  }
+}
+
+export async function handleDesignSystem(args = {}) {
   const { projectPath, requirements: req, description, goal, techStackPreference } = args;
   const requirements = req || description || goal;
 
-  if (!requirements) {
-    return {
-      content: [{ type: 'text', text: 'Error: requirements parametresi zorunludur.' }],
-      isError: true
-    };
+  if (!requirements || String(requirements).trim() === '') {
+    return fail('Error: `requirements` is required (or `description` / `goal`).');
   }
 
-  const architect = getArchitect(projectPath);
-  
-  if (techStackPreference && Array.isArray(techStackPreference)) {
-    architect.config.defaultTechStack = techStackPreference;
+  const key = keyOf(projectPath);
+  const techStack = parseTechStack(techStackPreference);
+  const architect = getArchitect(projectPath, techStack);
+
+  let blueprint;
+  try {
+    blueprint = await architect.generateBlueprint(String(requirements), {
+      projectPath: projectPath,
+      // Honoured by ArchitectAgent for the layered path; the agent's own config covers the rest.
+      ...(techStack ? { techStack } : {}),
+    });
+  } catch (error) {
+    return fail(`❌ Architecture design failed: ${error.message}`);
   }
 
-  const blueprint = await architect.generateBlueprint(requirements, { projectPath });
-  const summary = blueprintToSummary(blueprint);
+  if (!blueprint) {
+    return fail('❌ The architect returned no blueprint.');
+  }
 
-  return {
-    content: [{
-      type: 'text',
-      text: `[Architect Agent - System Design]
+  const summary = await summarizeOrNull(blueprint);
+  const stackLine = summary
+    ? summary.stack
+    : Array.isArray(blueprint.tech_stack)
+      ? blueprint.tech_stack.join(', ')
+      : '(unknown)';
 
-✅ Blueprint oluşturuldu: ${blueprint.project_name}
+  const detail = summary
+    ? `- Tech Stack: ${summary.stack}\n- Tables: ${summary.stats.tables}\n- API Endpoints: ${summary.stats.endpoints}\n` +
+      `- Components: ${summary.stats.components}\n- Steps: ${summary.stats.steps}\n- Complexity: ${summary.complexity}`
+    : `- Tech Stack: ${stackLine}\n(blueprint summary unavailable — the blueprint failed validation)`;
 
-📊 Özet:
-- Tech Stack: ${summary.stack}
-- Tablolar: ${summary.stats.tables}
-- API Endpoints: ${summary.stats.endpoints}
-- Komponentler: ${summary.stats.components}
-- Adımlar: ${summary.stats.steps}
-- Karmaşıklık: ${summary.complexity}
-
-${projectPath ? `📄 ARCHITECTURE.md kaydedildi: ${projectPath}/ARCHITECTURE.md` : ''}
-
-Blueprint JSON:
-\`\`\`json
-${JSON.stringify(blueprint, null, 2)}
-\`\`\``
-    }]
-  };
+  return ok(
+    `[Architect Agent - System Design]\n\n` +
+      `✅ Blueprint created: ${blueprint.project_name || '(unnamed)'}\n` +
+      `Project key: ${key}\n\n` +
+      `📊 Summary:\n${detail}\n\n` +
+      `${techStack ? `Requested tech stack applied to this project only: ${techStack.join(', ')}\n\n` : ''}` +
+      `${projectPath ? `📄 ARCHITECTURE.md saved: ${projectPath}/ARCHITECTURE.md\n\n` : ''}` +
+      `Blueprint JSON:\n\`\`\`json\n${JSON.stringify(blueprint, null, 2)}\n\`\`\``
+  );
 }
 
-export async function handleAnalyzeArchitecture(args) {
+export async function handleAnalyzeArchitecture(args = {}) {
   const { projectPath } = args;
 
   if (!projectPath) {
-    return {
-      content: [{ type: 'text', text: 'Error: projectPath parametresi zorunludur.' }],
-      isError: true
-    };
+    return fail('Error: `projectPath` is required.');
   }
 
   const architect = getArchitect(projectPath);
-  
-  const analysisPrompt = `Mevcut proje yapısını analiz et: ${projectPath}
-  
-Şunları belirle:
-1. Kullanılan teknolojiler
-2. Mimari pattern
-3. Klasör yapısı
-4. İyileştirme önerileri`;
 
-  const blueprint = await architect.generateBlueprint(analysisPrompt, { 
-    projectPath,
-    isAnalysis: true 
-  });
+  const analysisPrompt = `Analyze the existing project structure: ${projectPath}
 
-  return {
-    content: [{
-      type: 'text',
-      text: `[Architect Agent - Architecture Analysis]
+Determine:
+1. Technologies in use
+2. Architectural pattern
+3. Folder structure
+4. Improvement suggestions`;
 
-📂 Proje: ${projectPath}
+  let blueprint;
+  try {
+    blueprint = await architect.generateBlueprint(analysisPrompt, { projectPath, isAnalysis: true });
+  } catch (error) {
+    return fail(`❌ Architecture analysis failed: ${error.message}`);
+  }
 
-${JSON.stringify(blueprint, null, 2)}`
-    }]
-  };
+  return ok(
+    `[Architect Agent - Architecture Analysis]\n\n📂 Project: ${projectPath}\n\n${JSON.stringify(blueprint, null, 2)}`
+  );
 }
 
-export async function handleGenerateBlueprint(args) {
+export async function handleGenerateBlueprint(args = {}) {
   const { requirements, projectName, techStack } = args;
 
-  if (!requirements) {
-    return {
-      content: [{ type: 'text', text: 'Error: requirements parametresi zorunludur.' }],
-      isError: true
-    };
+  if (!requirements || String(requirements).trim() === '') {
+    return fail('Error: `requirements` is required.');
   }
 
-  const architect = getArchitect();
-  
-  if (techStack) {
-    architect.config.defaultTechStack = techStack;
+  const projectPath = args.projectPath || process.cwd();
+  const stack = parseTechStack(techStack);
+  const architect = getArchitect(projectPath, stack);
+
+  const task = projectName ? `${projectName}: ${requirements}` : String(requirements);
+
+  let blueprint;
+  try {
+    blueprint = await architect.generateBlueprint(task, {
+      projectPath: args.projectPath,
+      ...(stack ? { techStack: stack } : {}),
+    });
+  } catch (error) {
+    return fail(`❌ Blueprint generation failed: ${error.message}`);
   }
 
-  const task = projectName 
-    ? `${projectName}: ${requirements}`
-    : requirements;
-
-  const blueprint = await architect.generateBlueprint(task, {});
-
-  return {
-    content: [{
-      type: 'text',
-      text: `[Architect Agent - Blueprint Generated]
-
-\`\`\`json
-${JSON.stringify(blueprint, null, 2)}
-\`\`\``
-    }]
-  };
+  return ok(
+    `[Architect Agent - Blueprint Generated]\n\n` +
+      `${stack ? `Tech stack for this project: ${stack.join(', ')}\n\n` : ''}` +
+      `\`\`\`json\n${JSON.stringify(blueprint, null, 2)}\n\`\`\``
+  );
 }
 
-export async function handleVisualizeArchitecture(args) {
+export async function handleVisualizeArchitecture(args = {}) {
   const { projectPath } = args;
-
   const architect = getArchitect(projectPath);
   const blueprint = architect.getBlueprint();
 
   if (!blueprint) {
-    return {
-      content: [{ type: 'text', text: 'Önce design_system veya generate_blueprint çalıştırın.' }],
-      isError: true
-    };
+    return fail(
+      `No blueprint exists for ${keyOf(projectPath)}. Run design_system or generate_blueprint for this project first.` +
+        (architects.size > 1 ? `\nProjects with a blueprint: ${[...architects.keys()].join(', ')}` : '')
+    );
   }
 
+  let saved = null;
   if (projectPath) {
-    await architect.saveArchitectureDoc(blueprint, projectPath);
+    try {
+      await architect.saveArchitectureDoc(blueprint, projectPath);
+      saved = `${projectPath}/ARCHITECTURE.md`;
+    } catch (error) {
+      saved = `failed to save ARCHITECTURE.md: ${error.message}`;
+    }
   }
 
-  const markdown = architect.generateArchitectureMarkdown(blueprint);
+  let markdown;
+  try {
+    markdown = architect.generateArchitectureMarkdown(blueprint);
+  } catch (error) {
+    return fail(`❌ Could not render the architecture document: ${error.message}`);
+  }
 
-  return {
-    content: [{
-      type: 'text',
-      text: `[Architect Agent - Architecture Visualization]
-
-${projectPath ? `📄 ARCHITECTURE.md kaydedildi: ${projectPath}/ARCHITECTURE.md` : ''}
-
-${markdown}`
-    }]
-  };
+  return ok(
+    `[Architect Agent - Architecture Visualization]\n\n` +
+      `${saved ? (saved.startsWith('failed') ? `⚠️ ${saved}\n` : `📄 ARCHITECTURE.md saved: ${saved}\n`) : ''}\n` +
+      `${markdown}`
+  );
 }
 
-export async function handleGetBlueprintSummary(_args) {
-  const architect = getArchitect();
+export async function handleGetBlueprintSummary(args = {}) {
+  const architect = getArchitect(args?.projectPath);
   const summary = architect.getBlueprintSummary();
 
   if (!summary) {
-    return {
-      content: [{ type: 'text', text: 'Aktif blueprint yok. Önce design_system çalıştırın.' }],
-      isError: true
-    };
+    const known = [...architects.keys()];
+    return fail(
+      `No active blueprint for ${keyOf(args?.projectPath)}. Run design_system first.` +
+        (known.length ? `\nBlueprints exist for: ${known.join(', ')}` : '')
+    );
   }
 
-  return {
-    content: [{
-      type: 'text',
-      text: `[Blueprint Summary]
-
-📋 Proje: ${summary.name}
-🔧 Stack: ${summary.stack}
-📊 İstatistikler:
-  - Tablolar: ${summary.tables}
-  - Endpoints: ${summary.endpoints}
-  - Komponentler: ${summary.components}
-  - Adımlar: ${summary.steps}`
-    }]
-  };
+  return ok(
+    `[Blueprint Summary]\n\n📋 Project: ${summary.name}\n🔧 Stack: ${summary.stack}\n📊 Statistics:\n` +
+      `  - Tables: ${summary.tables}\n  - Endpoints: ${summary.endpoints}\n` +
+      `  - Components: ${summary.components}\n  - Steps: ${summary.steps}`
+  );
 }
 
 export const architectHandlers = {
@@ -192,5 +234,5 @@ export const architectHandlers = {
   analyze_architecture: handleAnalyzeArchitecture,
   generate_blueprint: handleGenerateBlueprint,
   visualize_architecture: handleVisualizeArchitecture,
-  get_blueprint_summary: handleGetBlueprintSummary
+  get_blueprint_summary: handleGetBlueprintSummary,
 };

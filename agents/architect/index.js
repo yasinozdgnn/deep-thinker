@@ -333,8 +333,27 @@ Return ONLY the technical instruction set for the Coder.`;
   }
 
   generateArchitectureMarkdown(blueprint) {
-    const { project_name, tech_stack, architecture, execution_steps, metadata } = blueprint;
-    const safeTechStack = Array.isArray(tech_stack) ? tech_stack : [];
+    // Every dereference below used to be unguarded: a blueprint without `architecture`
+    // (or with object-valued `columns`/`services`) threw inside the "only log the failure"
+    // caller, so ARCHITECTURE.md was silently never written.
+    const safeBlueprint = (blueprint && typeof blueprint === 'object') ? blueprint : {};
+    const { project_name, tech_stack, metadata } = safeBlueprint;
+    const architecture = (safeBlueprint.architecture && typeof safeBlueprint.architecture === 'object')
+      ? safeBlueprint.architecture
+      : {};
+    const listOf = (value) => (Array.isArray(value) ? value : []);
+    const joinText = (value) => {
+      const items = listOf(value).map(item => (typeof item === 'string' ? item : JSON.stringify(item)));
+      return items.length > 0 ? items.join(', ') : null;
+    };
+    const nameOf = (entity, fallback) => {
+      if (typeof entity === 'string') return entity;
+      if (entity && typeof entity === 'object') {
+        return entity.name || entity.table || entity.title || entity.component || fallback;
+      }
+      return fallback;
+    };
+    const safeTechStack = Array.isArray(tech_stack) ? tech_stack.filter(t => typeof t === 'string') : [];
 
     let doc = `# ${project_name} - Architecture Documentation
 
@@ -343,13 +362,13 @@ Return ONLY the technical instruction set for the Coder.`;
 
 ## Tech Stack
 
-${safeTechStack.map(t => `- ${t}`).join('\n')}
+${safeTechStack.map(t => `- ${t}`).join('\n') || '- (not specified)'}
 
 ---
 
 ## Overall Architecture
 
-${generateArchitectureDiagram(blueprint)}
+${generateArchitectureDiagram(safeBlueprint)}
 
 ---
 
@@ -357,19 +376,17 @@ ${generateArchitectureDiagram(blueprint)}
 
 ### ER Diagram
 
-${generateERDiagram(architecture.database?.tables || [])}
+${generateERDiagram(listOf(architecture.database?.tables))}
 
 ### Tables
 
 `;
 
-    if (architecture.database?.tables) {
-      for (const table of architecture.database.tables) {
-        doc += `#### ${table.name || 'Unnamed Table'}\n`;
-        doc += `- **Columns**: ${table.columns?.join(', ') || 'N/A'}\n`;
-        doc += `- **Relations**: ${table.relations?.join(', ') || 'N/A'}\n`;
-        doc += `- **Indexes**: ${table.indexes?.join(', ') || 'N/A'}\n\n`;
-      }
+    for (const table of listOf(architecture.database?.tables)) {
+      doc += `#### ${nameOf(table, 'Unnamed Table')}\n`;
+      doc += `- **Columns**: ${joinText(table && table.columns) || 'N/A'}\n`;
+      doc += `- **Relations**: ${joinText(table && table.relations) || 'N/A'}\n`;
+      doc += `- **Indexes**: ${joinText(table && table.indexes) || 'N/A'}\n\n`;
     }
 
     doc += `---
@@ -378,18 +395,16 @@ ${generateERDiagram(architecture.database?.tables || [])}
 
 ### Endpoint Map
 
-${generateEndpointDiagram(architecture.backend?.endpoints || [])}
+${generateEndpointDiagram(listOf(architecture.backend?.endpoints))}
 
 ### Services
 
 `;
 
-    if (architecture.backend?.services) {
-      for (const svc of architecture.backend.services) {
-        doc += `#### ${svc.name || 'Unnamed Service'}\n`;
-        doc += `- **Responsibility**: ${svc.responsibility || 'N/A'}\n`;
-        doc += `- **Dependencies**: ${svc.dependencies?.join(', ') || 'None'}\n\n`;
-      }
+    for (const svc of listOf(architecture.backend?.services)) {
+      doc += `#### ${nameOf(svc, 'Unnamed Service')}\n`;
+      doc += `- **Responsibility**: ${(svc && typeof svc === 'object' && svc.responsibility) || 'N/A'}\n`;
+      doc += `- **Dependencies**: ${joinText(svc && svc.dependencies) || 'None'}\n\n`;
     }
 
     doc += `---
@@ -398,23 +413,30 @@ ${generateEndpointDiagram(architecture.backend?.endpoints || [])}
 
 ### Component Tree
 
-${generateComponentTree(architecture.frontend?.component_tree || [])}
+${generateComponentTree(listOf(architecture.frontend?.component_tree))}
 
 ### Routes
 
 `;
 
-    if (architecture.frontend?.routes) {
+    const routes = listOf(architecture.frontend?.routes);
+    if (routes.length > 0) {
       doc += `| Path | Component | Auth Required |\n`;
       doc += `|------|-----------|---------------|\n`;
-      for (const route of architecture.frontend.routes) {
-        doc += `| ${route.path || '/'} | ${route.component || 'Unknown'} | ${route.auth ? '✅' : '❌'} |\n`;
+      for (const route of routes) {
+        const pathText = (route && typeof route === 'object' && route.path) ? route.path : '/';
+        const componentText = (route && typeof route === 'object' && route.component) ? route.component : 'Unknown';
+        const authText = (route && typeof route === 'object' && route.auth) ? '✅' : '❌';
+        doc += `| ${pathText} | ${componentText} | ${authText} |\n`;
       }
+    } else {
+      doc += '_(no routes defined)_\n';
     }
 
-    const safeSteps = execution_steps || [];
+    const safeSteps = listOf(safeBlueprint.execution_steps);
 
     doc += `
+
 
 ---
 
@@ -425,8 +447,10 @@ ${generateFlowchart(safeSteps)}
 ### Step List
 
 ${safeSteps.map((step, i) => {
-  const stepText = (typeof step === 'string') ? step : String(step);
-  return `${i + 1}. ${stepText.replace(/^\d+\.\s*/, '')}`;
+  const stepText = (typeof step === 'string')
+    ? step
+    : (step && typeof step === 'object' ? (step.name || step.description || JSON.stringify(step)) : String(step));
+  return `${i + 1}. ${String(stepText).replace(/^\d+\.\s*/, '')}`;
 }).join('\n')}
 
 ---
