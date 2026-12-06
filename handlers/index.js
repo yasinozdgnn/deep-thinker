@@ -12,6 +12,10 @@ import { securityHandlers } from './security.js';
 import { apiHandlers } from './api.js';
 import { agentHandlers } from './agent.js';
 import { opencodeHandlers } from './opencode.js';
+import { testingHandlers } from './testing.js';
+import { databaseHandlers } from './database.js';
+import { devopsHandlers } from './devops.js';
+import { advisoryHandlers } from './advisory.js';
 
 export const handlers = {
   ...coreHandlers,
@@ -28,5 +32,29 @@ export const handlers = {
   ...securityHandlers,
   ...apiHandlers,
   ...opencodeHandlers,
+  ...testingHandlers,
+  ...databaseHandlers,
+  ...devopsHandlers,
+  ...advisoryHandlers,
 };
 
+export {
+  coreHandlers,
+  fileOpsHandlers,
+  codeAnalysisHandlers,
+  gitOpsHandlers,
+  executionHandlers,
+  swarmHandlers,
+  memoryHandlers,
+  watcherHandlers,
+  projectHandlers,
+  architectHandlers,
+  agentHandlers,
+  securityHandlers,
+  apiHandlers,
+  opencodeHandlers,
+  testingHandlers,
+  databaseHandlers,
+  devopsHandlers,
+  advisoryHandlers,
+};

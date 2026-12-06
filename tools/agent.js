@@ -137,5 +137,30 @@ export const agentTools = [
       },
       required: ["projectPath"]
     }
+  },
+  {
+    name: "execute_mission",
+    description:
+      "Run the active plan step by step until it completes, a step fails, or maxSteps is reached. Steps advance automatically; a step that fails stops the mission.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goal: { type: "string", description: "Goal to plan and execute when no plan is active" },
+        projectPath: { type: "string", description: "Project context path" },
+        maxSteps: { type: "number", description: "Maximum number of steps to execute this call (default: 20, max: 50)" }
+      },
+      required: []
+    }
+  },
+  {
+    name: "log",
+    description: "Write a message to the agent log (stderr). Useful for marking progress in a long plan.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        message: { type: "string", description: "Message to log" }
+      },
+      required: ["message"]
+    }
   }
 ];

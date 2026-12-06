@@ -1,27 +1,32 @@
 {
-  "name": "glm-think-mcp",
-  "version": "1.0.0",
-  "description": "Ultra-Autonomous AI Software Engineer CLI & MCP. Full-stack architecting, coding, and self-healing QA powered by GLM-4.7 Swarm Intelligence.",
+  "name": "deep-thinker",
+  "version": "2.0.0",
+  "description": "Autonomous CLI coding agent: multi-agent swarm, real static security scanner, guarded command execution, local TF-IDF project search.",
   "main": "index.js",
   "type": "module",
   "bin": {
     "deep-think": "./bin/cli.js"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test test/*.test.mjs",
+    "test:parity": "node scripts/check-tool-parity.mjs",
+    "test:memory": "node scripts/selftest-memory.mjs",
+    "selftest": "node scripts/check-tool-parity.mjs && node --test test/*.test.mjs"
   },
   "keywords": [
     "ai-agent",
+    "cli",
     "mcp-server",
     "autonomous",
-    "glm4",
+    "coding-agent",
     "agentic-workflow",
-    "software-engineer",
-    "cli-agent",
-    "self-healing-code"
+    "swarm",
+    "security-scanner",
+    "static-analysis",
+    "nodejs"
   ],
-  "author": "",
-  "license": "ISC",
+  "author": "Yasin Özdoğan",
+  "license": "MIT",
   "dependencies": {
     "@apidevtools/swagger-parser": "^12.1.0",
     "@google/generative-ai": "^0.24.1",
@@ -34,5 +39,41 @@
     "sql-formatter": "^15.7.0",
     "yaml": "^2.8.2",
     "zod": "^3.22.0"
-  }
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yasinozdgnn/deep-thinker.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yasinozdgnn/deep-thinker/issues"
+  },
+  "homepage": "https://github.com/yasinozdgnn/deep-thinker#readme",
+  "files": [
+    "bin/",
+    "agents/",
+    "handlers/",
+    "helpers/",
+    "memory/",
+    "learning/",
+    "orchestrator/",
+    "planner/",
+    "decomposer/",
+    "prompts/",
+    "types/",
+    "tools/",
+    "registry/",
+    "sandbox/",
+    "security/",
+    "watcher/",
+    "utils/",
+    "index.js",
+    "config.js",
+    "proxy.js",
+    ".env.example",
+    "README.md",
+    "LICENSE"
+  ]
 }

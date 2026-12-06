@@ -9,6 +9,20 @@ export class TaskPlanner {
     this.memory = new MemoryManager(projectPath);
     this.currentPlan = null;
   }
+
+  /**
+   * Guard for every method that dereferences `this.currentPlan`.
+   *
+   * These used to do `this.currentPlan.currentStepIndex` directly, which threw
+   * "Cannot read properties of null" (TypeError) when called before createPlan — a raw
+   * TypeError instead of an actionable message.
+   */
+  _requirePlan(action = 'this operation') {
+    if (!this.currentPlan) {
+      throw new Error(`No active plan — ${action} requires a plan. Call createPlan() first.`);
+    }
+    return this.currentPlan;
+  }
   
   setProject(projectPath) {
     this.projectPath = projectPath;
@@ -89,8 +103,9 @@ export class TaskPlanner {
   }
   
   async markStepStarted(stepIndex = null) {
-    const index = stepIndex ?? this.currentPlan.currentStepIndex;
-    const step = this.currentPlan.steps[index];
+    const plan = this._requirePlan('markStepStarted');
+    const index = stepIndex ?? plan.currentStepIndex;
+    const step = plan.steps[index];
     
     if (!step) {
       throw new Error(`Step ${index} not found`);
@@ -98,14 +113,15 @@ export class TaskPlanner {
     
     step.status = 'in_progress';
     step.startedAt = new Date().toISOString();
-    this.currentPlan.updatedAt = new Date().toISOString();
+    plan.updatedAt = new Date().toISOString();
     
     return step;
   }
   
   async markStepCompleted(stepIndex = null, result = null) {
-    const index = stepIndex ?? this.currentPlan.currentStepIndex;
-    const step = this.currentPlan.steps[index];
+    const plan = this._requirePlan('markStepCompleted');
+    const index = stepIndex ?? plan.currentStepIndex;
+    const step = plan.steps[index];
     
     if (!step) {
       throw new Error(`Step ${index} not found`);
@@ -114,13 +130,13 @@ export class TaskPlanner {
     step.status = 'completed';
     step.result = result;
     step.completedAt = new Date().toISOString();
-    this.currentPlan.updatedAt = new Date().toISOString();
-    await this.memory.updatePlanProgress(this.currentPlan.id, this.currentPlan.status, index + 1);
+    plan.updatedAt = new Date().toISOString();
+    await this.memory.updatePlanProgress(plan.id, plan.status, index + 1);
     
     if (this.projectPath) {
       await this.memory.recordToolExecution(
         step.tool,
-        { planId: this.currentPlan.id, stepIndex: index, ...step.args },
+        { planId: plan.id, stepIndex: index, ...step.args },
         true,
         step.completedAt && step.startedAt 
           ? new Date(step.completedAt) - new Date(step.startedAt) 
@@ -136,8 +152,9 @@ export class TaskPlanner {
   }
   
   async markStepFailed(stepIndex = null, error = null) {
-    const index = stepIndex ?? this.currentPlan.currentStepIndex;
-    const step = this.currentPlan.steps[index];
+    const plan = this._requirePlan('markStepFailed');
+    const index = stepIndex ?? plan.currentStepIndex;
+    const step = plan.steps[index];
     
     if (!step) {
       throw new Error(`Step ${index} not found`);
@@ -146,16 +163,17 @@ export class TaskPlanner {
     step.status = 'failed';
     step.error = error;
     step.completedAt = new Date().toISOString();
-    step.retryCount++;
-    this.currentPlan.updatedAt = new Date().toISOString();
-    await this.memory.updatePlanProgress(this.currentPlan.id, 'failed', index);
+    // `step.retryCount++` on an older/partial plan object produced NaN.
+    step.retryCount = Number.isInteger(step.retryCount) ? step.retryCount + 1 : 1;
+    plan.updatedAt = new Date().toISOString();
+    await this.memory.updatePlanProgress(plan.id, 'failed', index);
     
     if (this.projectPath) {
       await this.memory.recordError(
         step.tool,
         'step_failure',
         typeof error === 'string' ? error : error?.message || 'Unknown error',
-        { planId: this.currentPlan.id, stepIndex: index, ...step.args }
+        { planId: plan.id, stepIndex: index, ...step.args }
       );
     }
     
@@ -163,13 +181,11 @@ export class TaskPlanner {
   }
   
   async nextStep() {
-    if (!this.currentPlan) {
-      throw new Error('No active plan');
-    }
+    const plan = this._requirePlan('nextStep');
     
-    this.currentPlan.currentStepIndex++;
+    plan.currentStepIndex++;
     
-    if (this.currentPlan.currentStepIndex >= this.currentPlan.steps.length) {
+    if (plan.currentStepIndex >= plan.steps.length) {
       return this.completePlan();
     }
     
@@ -194,8 +210,19 @@ export class TaskPlanner {
     if (!this.currentPlan) return null;
     
     this.currentPlan.status = 'failed';
-    this.currentPlan.error = error;
+    this.currentPlan.error = typeof error === 'string' ? error : (error?.message || String(error ?? 'Unknown error'));
     this.currentPlan.updatedAt = new Date().toISOString();
+    
+    // BUG FIX: only completePlan() ever wrote to the DB, so a failed plan stayed
+    // 'pending'/'in_progress' in storage forever. Persist the failure too — and if the
+    // write itself fails, say so on the plan instead of hiding it.
+    try {
+      await this.memory.updatePlanProgress(this.currentPlan.id, 'failed', this.currentPlan.currentStepIndex || 0);
+      this.currentPlan.persistenceError = null;
+    } catch (persistError) {
+      this.currentPlan.persistenceError = `failed to persist failed status: ${persistError.message}`;
+      console.error(`[PLANNER] ${this.currentPlan.persistenceError}`);
+    }
     
     return this.currentPlan;
   }
@@ -219,6 +246,8 @@ export class TaskPlanner {
       fileSnapshots
     );
     
+    // A restored plan may not carry `checkpoints` (older snapshots).
+    if (!Array.isArray(this.currentPlan.checkpoints)) this.currentPlan.checkpoints = [];
     this.currentPlan.checkpoints.push({
       id: checkpointId,
       stepIndex: this.currentPlan.currentStepIndex,
@@ -263,8 +292,9 @@ export class TaskPlanner {
   }
   
   async retryStep(stepIndex = null) {
-    const index = stepIndex ?? this.currentPlan.currentStepIndex;
-    const step = this.currentPlan.steps[index];
+    const plan = this._requirePlan('retryStep');
+    const index = stepIndex ?? plan.currentStepIndex;
+    const step = plan.steps[index];
     
     if (!step) {
       throw new Error(`Step ${index} not found`);
@@ -279,8 +309,9 @@ export class TaskPlanner {
   }
   
   async skipStep(stepIndex = null) {
-    const index = stepIndex ?? this.currentPlan.currentStepIndex;
-    const step = this.currentPlan.steps[index];
+    const plan = this._requirePlan('skipStep');
+    const index = stepIndex ?? plan.currentStepIndex;
+    const step = plan.steps[index];
     
     if (!step) {
       throw new Error(`Step ${index} not found`);
@@ -293,20 +324,23 @@ export class TaskPlanner {
   }
   
   canRetry(stepIndex = null) {
-    const index = stepIndex ?? this.currentPlan?.currentStepIndex;
-    const step = this.currentPlan?.steps[index];
+    const plan = this.currentPlan;
+    if (!plan || !Array.isArray(plan.steps)) return false;
+    const index = stepIndex ?? plan.currentStepIndex;
+    const step = plan.steps[index];
     
     if (!step) return false;
-    return step.retryCount < (step.maxRetries || 2);
+    return (step.retryCount || 0) < (step.maxRetries || 2);
   }
   
   getProgress() {
     if (!this.currentPlan) return null;
+    const steps = Array.isArray(this.currentPlan.steps) ? this.currentPlan.steps : [];
     
-    const total = this.currentPlan.steps.length;
-    const completed = this.currentPlan.steps.filter(s => s.status === 'completed').length;
-    const failed = this.currentPlan.steps.filter(s => s.status === 'failed').length;
-    const skipped = this.currentPlan.steps.filter(s => s.status === 'skipped').length;
+    const total = steps.length;
+    const completed = steps.filter(s => s.status === 'completed').length;
+    const failed = steps.filter(s => s.status === 'failed').length;
+    const skipped = steps.filter(s => s.status === 'skipped').length;
     
     return {
       total,
@@ -315,7 +349,7 @@ export class TaskPlanner {
       skipped,
       pending: total - completed - failed - skipped,
       percentage: total > 0 ? Math.round((completed / total) * 100) : 0,
-      currentStep: this.currentPlan.currentStepIndex + 1
+      currentStep: (this.currentPlan.currentStepIndex || 0) + 1
     };
   }
   

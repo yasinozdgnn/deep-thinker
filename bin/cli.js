@@ -3,15 +3,23 @@
 import { callAIStreaming } from '../helpers/ai-client.js';
 import { executeToolLogic, detectTool, getAgentModules } from '../index.js';
 import readline from 'readline';
-import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import {
+  ENV_PATH,
+  ensureEnvFile,
+  getProvider,
+  getProviderKey,
+  getModel,
+  listProviderStatus,
+  normalizeProvider,
+  PROVIDERS,
+} from '../helpers/env.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const ENV_PATH = path.join(__dirname, '../.env');
-dotenv.config({ path: ENV_PATH, quiet: true });
+ensureEnvFile();
 
 // ─── Color System ──────────────────────────────────────────────
 const c = {
@@ -57,16 +65,33 @@ function parseEnv(text) {
 }
 
 function setEnvVar(key, value) {
-  let text = fs.readFileSync(ENV_PATH, 'utf-8');
+  ensureEnvFile();
+  let text = '';
+  try {
+    text = fs.readFileSync(ENV_PATH, 'utf-8');
+  } catch {
+    text = '# Deep Thinker configuration\n';
+  }
   const escapedValue = value;
   const regex = new RegExp(`^${key}=.*$`, 'm');
   if (regex.test(text)) {
     text = text.replace(regex, `${key}=${escapedValue}`);
   } else {
-    text += `\n${key}=${escapedValue}`;
+    if (!text.endsWith('\n')) text += '\n';
+    text += `${key}=${escapedValue}\n`;
   }
   fs.writeFileSync(ENV_PATH, text, 'utf-8');
   process.env[key] = value;
+}
+
+/** Read .env as a map without ever throwing on a missing file. */
+function readEnvMap() {
+  ensureEnvFile();
+  try {
+    return parseEnv(fs.readFileSync(ENV_PATH, 'utf-8'));
+  } catch {
+    return {};
+  }
 }
 
 // ─── Helpers ────────────────────────────────────────────────────
@@ -93,6 +118,17 @@ function box(title, content, titleColor = c.g1, borderColor = c.dim) {
   return '\n' + topWithTitle + '\n' + mid + '\n' + bot + '\n';
 }
 
+/**
+ * Spinners are tracked at module level: an un-stopped one keeps writing to stdout
+ * forever (an early error used to print ~85 KB of animation frames after the failure).
+ */
+const activeSpinners = new Set();
+
+function stopAllSpinners() {
+  for (const stop of activeSpinners) stop();
+  activeSpinners.clear();
+}
+
 function spinner(text = 'Processing') {
   const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
   let i = 0;
@@ -100,18 +136,26 @@ function spinner(text = 'Processing') {
     process.stdout.write(`\r${c.dim}${frames[i]} ${text}...${c.reset}`);
     i = (i + 1) % frames.length;
   }, 80);
-  return {
+
+  const stop = () => clearInterval(timer);
+  const handle = {
     done(msg = '') {
-      clearInterval(timer);
+      stop();
+      activeSpinners.delete(stop);
       process.stdout.write(`\r${c.green}●${c.reset} ${msg || text + ' '}`);
       if (msg) process.stdout.write('\n');
     },
     fail(msg = '') {
-      clearInterval(timer);
+      stop();
+      activeSpinners.delete(stop);
       process.stdout.write(`\r${c.red}●${c.reset} ${msg || text + ' failed'}\n`);
-    }
+    },
+    stop,
   };
+  activeSpinners.add(stop);
+  return handle;
 }
+
 
 function divider(char = '─', color = c.dim) {
   const w = process.stdout.columns || 72;
@@ -119,21 +163,22 @@ function divider(char = '─', color = c.dim) {
 }
 
 // ─── Model/Provider helpers ──────────────────────────────────────
+// Provider/model/key resolution lives in helpers/env.js so the CLI, the agent and
+// the tools always agree (and so OPENCODE_GO_API_KEY-style aliases are honoured).
 
-function getProvider() {
-  return process.env.AI_PROVIDER || 'openrouter';
-}
-
-function getModel() {
-  return process.env.ZEN_MODEL || process.env.OPENROUTER_MODEL || 'deepseek-v4-flash-free';
-}
-
-const AVAILABLE_PROVIDERS = [
-  { id: 'zen',      name: 'ZEN API',      desc: 'Ücretsiz modeller (deepseek, mimo, nemotron)', free: true },
-  { id: 'openrouter', name: 'OpenRouter', desc: 'Çoklu model sağlayıcı (GPT, Claude, Gemini)', free: false },
-  { id: 'gemini',   name: 'Google Gemini',desc: 'Google Gemini API (doğrudan SDK)', free: true },
-  { id: 'go',       name: 'OpenCode Go',  desc: 'OpenCode Go ücretli API', free: false },
-];
+const AVAILABLE_PROVIDERS = Object.entries(PROVIDERS).map(([id, meta]) => ({
+  id,
+  name: meta.label,
+  desc:
+    id === 'zen'
+      ? 'Free models (deepseek, mimo, nemotron)'
+      : id === 'go'
+        ? 'OpenCode Go plan (paid, larger context)'
+        : id === 'openrouter'
+          ? 'Multi-provider gateway (GPT, Claude, Gemini)'
+          : 'Direct Google Gemini SDK',
+  defaultModel: meta.defaultModel,
+}));
 
 const ZEN_FREE_MODELS = [
   'deepseek-v4-flash-free',
@@ -144,11 +189,12 @@ const ZEN_FREE_MODELS = [
 
 function statusBar() {
   const provider = getProvider();
-  const model = getModel();
+  const model = getModel(provider);
   const right = `${c.dim}⚡ ${c.cyan}${provider}${c.dim}/${c.green}${model}${c.reset}`;
   const dots = c.dim + '·'.repeat(Math.max(2, (process.stdout.columns || 72) - right.length + 8)) + c.reset;
   return c.dim + '▸ ' + c.bold + 'deep-thinker' + c.reset + ' ' + dots + ' ' + right;
 }
+
 
 // ─── ASCII Banner ──────────────────────────────────────────────
 
@@ -229,24 +275,25 @@ function showHelp() {
 // ─── MODELS LIST ────────────────────────────────────────────────
 
 function showModels() {
-  const activeModel = getModel();
   const activeProvider = getProvider();
+  const activeModel = getModel(activeProvider);
 
-  console.log(`\n  ${c.bold}${c.g1}📦 ZEN API — Ücretsiz Modeller${c.reset}`);
+  console.log(`\n  ${c.bold}${c.g1}📦 Known free models (zen)${c.reset}`);
   console.log(`  ${c.dim}${'─'.repeat(36)}${c.reset}`);
   for (const m of ZEN_FREE_MODELS) {
     const active = m === activeModel && activeProvider === 'zen';
-    console.log(`  ${active ? c.green + '●' : c.dim + '○'}${c.reset} ${active ? c.bold : ''}${m}${c.reset}${active ? c.green + ' ← aktif' : ''}${c.reset}`);
+    console.log(`  ${active ? c.green + '●' : c.dim + '○'}${c.reset} ${active ? c.bold : ''}${m}${c.reset}${active ? c.green + ' ← active' : ''}${c.reset}`);
   }
 
-  console.log(`\n  ${c.bold}${c.g1}🔌 Desteklenen Provider'lar${c.reset}`);
+  console.log(`\n  ${c.bold}${c.g1}🔌 Providers${c.reset}`);
   console.log(`  ${c.dim}${'─'.repeat(36)}${c.reset}`);
-  for (const p of AVAILABLE_PROVIDERS) {
-    const active = p.id === activeProvider;
-    const keyOk = process.env[`${p.id.toUpperCase()}_API_KEY`] || 
-                  (p.id === 'go' && process.env.GO_API_KEY) ||
-                  (p.id === 'openrouter' && process.env.OPENROUTER_API_KEY);
-    console.log(`  ${active ? c.green + '●' : c.dim + '○'}${c.reset} ${active ? c.bold : ''}${p.id}${c.reset}  ${c.dim}${p.desc}${c.reset} ${keyOk ? c.green + '✓' : c.red + '✗ anahtar yok'}`);
+  for (const info of listProviderStatus()) {
+    const mark = info.active ? `${c.green}●` : `${c.dim}○`;
+    const keyLabel = info.keyStatus === 'missing' ? `${c.red}✗ no key` : `${c.green}✓ ${info.keyStatus}`;
+    console.log(
+      `  ${mark}${c.reset} ${info.active ? c.bold : ''}${info.id}${c.reset}  ${c.dim}${PROVIDERS[info.id].label}${c.reset}\n` +
+        `      ${c.dim}model:${c.reset} ${c.white}${info.model}${c.reset}  ${keyLabel}${c.reset}`
+    );
   }
   console.log('');
 }
@@ -255,47 +302,55 @@ function showModels() {
 
 function showStatus() {
   const provider = getProvider();
-  const model = getModel();
-  const env = parseEnv(fs.readFileSync(ENV_PATH, 'utf-8'));
+  const model = getModel(provider);
+  const env = readEnvMap();
+  const statuses = listProviderStatus();
+  const active = statuses.find((s) => s.id === provider);
 
   const rows = [
     ['Provider', provider],
     ['Model', model],
-    ['ZEN API Key', env.ZEN_API_KEY ? '✓ tanımlı' : '✗ eksik'],
-    ['ZEN Model', env.ZEN_MODEL || '—'],
-    ['OpenRouter Key', env.OPENROUTER_API_KEY ? '✓ tanımlı' : '✗ eksik'],
-    ['Gemini Key', env.GEMINI_API_KEY ? '✓ tanımlı' : '✗ eksik'],
-    ['Go API Key', env.GO_API_KEY ? '✓ tanımlı' : '✗ eksik'],
-    ['Proxy Port', env.PROXY_PORT || '—'],
-    ['OpenCode Path', env.OPENCODE_PATH || '—'],
+    ['API key', active?.keyStatus === 'missing' ? '✗ missing' : `✓ ${active?.keyStatus ?? 'unknown'}`],
+    ['Base URL', active?.baseUrl || '—'],
+    ['Env file', fs.existsSync(ENV_PATH) ? ENV_PATH : '— (not created yet)'],
+    ['Proxy port', env.PROXY_PORT || '—'],
+    ['OpenCode path', env.OPENCODE_PATH || '—'],
     ['Node', process.version],
     ['Platform', process.platform],
     ['CWD', process.cwd()],
   ];
 
-  const keyW = Math.max(...rows.map(r => r[0].length));
-  const valW = Math.max(...rows.map(r => r[1].length));
+  const keyW = Math.max(...rows.map((r) => r[0].length));
+  const valW = Math.max(...rows.map((r) => r[1].length));
   const boxW = keyW + valW + 7;
 
   console.log(`\n  ${c.bold}${c.g1}📊 Deep Thinker Status${c.reset}`);
   console.log(`  ${c.dim}┌${'─'.repeat(boxW)}┐${c.reset}`);
   for (const [key, val] of rows) {
-    const coloredVal = val.includes('✓') ? c.green + val + c.reset
-      : val.includes('✗') ? c.red + val + c.reset
-      : c.white + val + c.reset;
+    const coloredVal = val.includes('✓')
+      ? c.green + val + c.reset
+      : val.includes('✗')
+        ? c.red + val + c.reset
+        : c.white + val + c.reset;
     console.log(`  ${c.dim}│${c.reset} ${c.cyan}${key.padEnd(keyW)}${c.reset} ${c.dim}:${c.reset} ${coloredVal}${' '.repeat(Math.max(0, valW - val.length))} ${c.dim}│${c.reset}`);
   }
   console.log(`  ${c.dim}└${'─'.repeat(boxW)}┘${c.reset}\n`);
+
+  if (active?.keyStatus === 'missing') {
+    console.log(`  ${c.yellow}!${c.reset} No key for provider "${provider}". Set it with: ${c.cyan}deep-think config set ${provider === 'go' ? 'GO_API_KEY' : provider.toUpperCase() + '_API_KEY'}=...${c.reset}\n`);
+  }
 }
+
 
 // ─── CONFIG COMMANDS ─────────────────────────────────────────────
 
 function handleConfig(args) {
   const sub = args[0];
   if (!sub || sub === 'list') {
-    const env = parseEnv(fs.readFileSync(ENV_PATH, 'utf-8'));
-    const keys = ['AI_PROVIDER', 'ZEN_MODEL', 'OPENROUTER_MODEL', 'PROXY_PORT', 'OPENCODE_PATH', 'ZEN_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY', 'GO_API_KEY'];
-    console.log(`\n  ${c.bold}${c.g1}⚙️  Config${c.reset}\n`);
+    const env = readEnvMap();
+    const keys = ['AI_PROVIDER', 'ZEN_MODEL', 'GO_MODEL', 'OPENROUTER_MODEL', 'GEMINI_MODEL', 'AI_MAX_TOKENS', 'PROXY_PORT', 'OPENCODE_PATH', 'ZEN_API_KEY', 'GO_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY'];
+    console.log(`\n  ${c.bold}${c.g1}⚙️  Config${c.reset}  ${c.dim}(${ENV_PATH})${c.reset}\n`);
+    let shown = 0;
     for (const key of keys) {
       const val = env[key];
       if (!val) continue;
@@ -303,20 +358,23 @@ function handleConfig(args) {
         ? val.slice(0, 4) + '****' + val.slice(-4)
         : val;
       console.log(`  ${c.cyan}${key.padEnd(22)}${c.reset} ${c.dim}=${c.reset} ${c.white}${masked}${c.reset}`);
+      shown++;
     }
+    if (shown === 0) console.log(`  ${c.yellow}No values set yet.${c.reset} ${c.dim}Run: deep-think config set GO_API_KEY=...${c.reset}`);
     console.log('');
     return;
   }
 
   if (sub === 'get') {
     const key = args[1];
-    if (!key) { console.log(`  ${c.red}✗ Kullanım: config get <KEY>${c.reset}`); return; }
-    const env = parseEnv(fs.readFileSync(ENV_PATH, 'utf-8'));
-    const val = env[key];
+    if (!key) { console.log(`  ${c.red}✗ Usage: config get <KEY>${c.reset}`); return; }
+    const env = readEnvMap();
+    const val = env[key.toUpperCase()];
     if (val === undefined) {
-      console.log(`  ${c.yellow}! ${key} bulunamadı${c.reset}`);
+      console.log(`  ${c.yellow}! ${key} not found${c.reset}`);
     } else {
-      console.log(`  ${c.cyan}${key}${c.reset} ${c.dim}=${c.reset} ${c.white}${val}${c.reset}`);
+      const masked = key.toUpperCase().includes('API_KEY') ? val.slice(0, 4) + '****' + val.slice(-4) : val;
+      console.log(`  ${c.cyan}${key.toUpperCase()}${c.reset} ${c.dim}=${c.reset} ${c.white}${masked}${c.reset}`);
     }
     return;
   }
@@ -324,44 +382,45 @@ function handleConfig(args) {
   if (sub === 'set') {
     const pair = args[1];
     if (!pair || !pair.includes('=')) {
-      console.log(`  ${c.red}✗ Kullanım: config set <KEY>=<value>${c.reset}`);
-      console.log(`  ${c.dim}  Örn: config set provider=zen${c.reset}`);
-      console.log(`  ${c.dim}  Örn: config set model=deepseek-v4-flash-free${c.reset}`);
+      console.log(`  ${c.red}✗ Usage: config set <KEY>=<value>${c.reset}`);
+      console.log(`  ${c.dim}  e.g. config set provider=go${c.reset}`);
+      console.log(`  ${c.dim}  e.g. config set model=deepseek-v4.1-flash${c.reset}`);
+      console.log(`  ${c.dim}  e.g. config set GO_API_KEY=...${c.reset}`);
       return;
     }
     const eqIdx = pair.indexOf('=');
     let key = pair.slice(0, eqIdx).trim().toUpperCase();
     let value = pair.slice(eqIdx + 1).trim();
 
-    // Normalize short names
+    // Friendly aliases map onto the variable the active provider actually reads.
     if (key === 'PROVIDER') {
       key = 'AI_PROVIDER';
+      value = normalizeProvider(value);
     } else if (key === 'MODEL') {
-      if (getProvider() === 'zen' || pair.includes('free')) {
-        key = 'ZEN_MODEL';
-      } else {
-        key = 'OPENROUTER_MODEL';
-      }
+      const provider = normalizeProvider(args[2] || getProvider());
+      key = { go: 'GO_MODEL', zen: 'ZEN_MODEL', openrouter: 'OPENROUTER_MODEL', gemini: 'GEMINI_MODEL' }[provider] || 'GO_MODEL';
     }
 
     setEnvVar(key, value);
-    console.log(`  ${c.green}✓ ${c.cyan}${key}${c.reset} ${c.dim}=${c.reset} ${c.white}${value}${c.reset}`);
-    console.log(`  ${c.dim}  Kalıcı olarak kaydedildi.${c.reset}`);
+    console.log(`  ${c.green}✓ ${c.cyan}${key}${c.reset} ${c.dim}=${c.reset} ${c.white}${key.includes('API_KEY') ? value.slice(0, 4) + '****' : value}${c.reset}`);
+    console.log(`  ${c.dim}  Saved to ${ENV_PATH}${c.reset}`);
     return;
   }
 
-  console.log(`  ${c.red}✗ Bilinmeyen config alt komutu: ${sub}${c.reset}`);
-  console.log(`  ${c.dim}  Kullanım: config list | get <key> | set <key>=<value>${c.reset}`);
+  console.log(`  ${c.red}✗ Unknown config subcommand: ${sub}${c.reset}`);
+  console.log(`  ${c.dim}  Usage: config list | get <key> | set <key>=<value>${c.reset}`);
 }
+
 
 // ─── ASK QUESTION ────────────────────────────────────────────────
 
 async function askQuestion(query, options = {}) {
-  const hasApiKey = process.env.OPENROUTER_API_KEY || process.env.ZEN_API_KEY || process.env.GEMINI_API_KEY;
+  const provider = normalizeProvider(options.provider || getProvider());
+  const hasApiKey = getProviderKey(provider);
   if (!hasApiKey) {
-    process.stderr.write(`\n${c.red}${c.bold}✖ ERROR:${c.reset} ${c.white}No API key found.${c.reset}`);
-    process.stderr.write(`\n${c.dim}  Set OPENROUTER_API_KEY, ZEN_API_KEY, or GEMINI_API_KEY in .env${c.reset}\n`);
-    process.exit(1);
+    process.stderr.write(`\n${c.red}${c.bold}✖ ERROR:${c.reset} ${c.white}No API key for provider "${provider}".${c.reset}`);
+    process.stderr.write(`\n${c.dim}  Set it with: deep-think config set ${provider === 'go' ? 'GO_API_KEY' : provider.toUpperCase() + '_API_KEY'}=<your-key>${c.reset}\n`);
+    return;
   }
 
   // Geçici provider/model override
@@ -436,9 +495,11 @@ async function askQuestion(query, options = {}) {
     divider('━', `\x1b[38;5;237m`);
 
   } catch (error) {
+    stopAllSpinners();
     console.error(`\n  ${c.red}${c.bold}✖ Error:${c.reset} ${c.white}${error.message}${c.reset}`);
     divider('━', `\x1b[38;5;237m`);
   } finally {
+    stopAllSpinners();
     if (options.provider) process.env.AI_PROVIDER = origProvider;
     if (options.model) {
       if (origZenModel !== undefined) process.env.ZEN_MODEL = origZenModel;
@@ -584,4 +645,27 @@ async function main() {
   });
 }
 
-main();
+// ─── Global failure handling ────────────────────────────────────
+// Without this an unexpected rejection leaves a spinner running and prints a raw stack.
+
+process.on('uncaughtException', (error) => {
+  stopAllSpinners();
+  console.error(`\n  ${c.red}${c.bold}✖ Uncaught error:${c.reset} ${c.white}${error?.message || error}${c.reset}`);
+  if (process.env.DEEP_THINKER_DEBUG) console.error(error);
+  process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  stopAllSpinners();
+  const message = reason?.message || String(reason);
+  console.error(`\n  ${c.red}${c.bold}✖ Unhandled rejection:${c.reset} ${c.white}${message}${c.reset}`);
+  if (process.env.DEEP_THINKER_DEBUG) console.error(reason);
+  process.exit(1);
+});
+
+main().catch((error) => {
+  stopAllSpinners();
+  console.error(`\n  ${c.red}${c.bold}✖ ${error?.message || error}${c.reset}\n`);
+  if (process.env.DEEP_THINKER_DEBUG) console.error(error);
+  process.exit(1);
+});

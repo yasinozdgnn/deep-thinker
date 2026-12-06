@@ -1,345 +1,262 @@
-import dotenv from 'dotenv';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import { GoogleGenerativeAI } from '@google/generative-ai';
+/**
+ * Provider-agnostic AI client.
+ *
+ * Two calling conventions are supported on purpose:
+ *   callAI(prompt)                                  -> plain text answer
+ *   callAIJson(prompt, { schemaHint })              -> parsed JSON object or a clear error
+ *
+ * Agent code MUST use callAIJson for structured work. Historically the agents asked
+ * for "raw JSON only" while the system prompt demanded prose, which is why most
+ * pipelines failed at the parse step.
+ */
 import { DEEP_THINKING_SYSTEM_PROMPT } from '../prompts/index.js';
-import { callZenRaw, callZen } from './providers/zen.js';
-import { callGoRaw, callGo } from './providers/go.js';
+import { robustJSONParse } from './json-utils.js';
+import {
+  getProvider,
+  getProviderKey,
+  getModel,
+  getMaxTokens,
+  loadEnv,
+  normalizeProvider,
+  PROVIDERS,
+} from './env.js';
+import { callGoRaw, callGoStreaming, readSseStream } from './providers/go.js';
+import { callZenRaw, callZenStreaming } from './providers/zen.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+loadEnv();
 
-// Load .env
-dotenv.config({ path: path.join(__dirname, '../.env'), quiet: true });
-
-// Provider selection
-const AI_PROVIDER = (process.env.AI_PROVIDER || 'zen').toLowerCase();
-
-// Keys
-const OPENROUTER_API_KEY = (process.env.OPENROUTER_API_KEY || '').trim();
-const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GEMİNİ_API_KEY || '').trim();
-const ZEN_API_KEY = (process.env.ZEN_API_KEY || '').trim();
-
-// Models
-const ZEN_MODEL = process.env.ZEN_MODEL || 'deepseek-v4-flash-free';
-const GO_MODEL = process.env.GO_MODEL || 'gemini-2.0-flash';
-const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'openrouter/free';
-
-// console.error(`[AI] Provider: ${AI_PROVIDER} | Model: ${AI_PROVIDER === 'zen' ? ZEN_MODEL : AI_PROVIDER === 'go' ? GO_MODEL : OPENROUTER_MODEL}`);
-
-// Initialize Gemini SDK if key is available
-const genAI = GEMINI_API_KEY ? new GoogleGenerativeAI(GEMINI_API_KEY) : null;
+function normalizeOptions(optionsOrBoolean) {
+  if (typeof optionsOrBoolean === 'boolean') return { useSystemPrompt: optionsOrBoolean };
+  return optionsOrBoolean || {};
+}
 
 /**
- * Main API call - routes to the configured provider
+ * Low-level call. Returns the raw provider response object.
  */
-export async function callAIRaw(prompt, useSystemPrompt = true) {
-  const systemPrompt = useSystemPrompt ? DEEP_THINKING_SYSTEM_PROMPT : '';
+export async function callAIRaw(prompt, optionsOrBoolean = {}) {
+  const options = normalizeOptions(optionsOrBoolean);
+  const provider = normalizeProvider(options.provider || getProvider());
+  const model = options.model || getModel(provider);
+  const useSystemPrompt = options.useSystemPrompt === true;
+  const systemPrompt = options.systemPrompt || (useSystemPrompt ? DEEP_THINKING_SYSTEM_PROMPT : '');
 
-  switch (AI_PROVIDER) {
-    case 'zen': {
-      if (!ZEN_API_KEY) {
-        throw new Error('ZEN_API_KEY is not set! Configure it in .env');
-      }
-      const model = process.env.ZEN_MODEL || ZEN_MODEL;
-      console.error(`[ZEN] Using model: ${model}`);
-      return await callZenRaw(prompt, { model, useSystemPrompt, systemPrompt });
-    }
+  if (typeof prompt !== 'string' || prompt.trim() === '') {
+    throw new Error('callAIRaw received an empty prompt');
+  }
 
-    case 'go': {
-      if (!ZEN_API_KEY) {
-        throw new Error('ZEN_API_KEY is not set (required for GO API via OpenCode Go)');
-      }
-      const model = process.env.GO_MODEL || GO_MODEL;
-      console.error(`[GO] Using model: ${model}`);
-      return await callGoRaw(prompt, { model, useSystemPrompt, systemPrompt });
-    }
-
-    case 'gemini': {
-      if (!GEMINI_API_KEY) {
-        throw new Error('GEMINI_API_KEY is not set!');
-      }
-      return await callGeminiRaw(prompt, useSystemPrompt);
-    }
-
+  switch (provider) {
+    case 'go':
+      return callGoRaw(prompt, { model, systemPrompt, maxTokens: options.maxTokens, timeout: options.timeout });
+    case 'zen':
+      return callZenRaw(prompt, { model, systemPrompt, maxTokens: options.maxTokens, timeout: options.timeout });
     case 'openrouter':
-    default: {
-      if (!OPENROUTER_API_KEY) {
-        throw new Error('OPENROUTER_API_KEY is not set!');
-      }
-      return await callOpenRouterRaw(prompt, useSystemPrompt);
-    }
-  }
-}
-
-/**
- * OpenRouter API implementation
- */
-async function callOpenRouterRaw(prompt, useSystemPrompt = true) {
-  const { default: axios } = await import('axios');
-  const messages = [];
-  if (useSystemPrompt) {
-    messages.push({ role: 'system', content: DEEP_THINKING_SYSTEM_PROMPT });
-  }
-  messages.push({ role: 'user', content: prompt });
-
-  const safePrompt = prompt || '';
-  console.error(`[OpenRouter] Sending request... (Prompt length: ${safePrompt.length})`);
-  const startTime = Date.now();
-  const MAX_RETRIES = 3;
-
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    try {
-      const response = await axios.post(
-        'https://openrouter.ai/api/v1/chat/completions',
-        { model: OPENROUTER_MODEL, messages, reasoning: { enabled: true } },
-        {
-          headers: {
-            Authorization: `Bearer ${OPENROUTER_API_KEY}`,
-            'X-Title': 'Deep Thinker MCP',
-            'HTTP-Referer': 'https://github.com/yasinozdgnn/deep-thinker'
-          },
-          timeout: 0
-        }
+      return callOpenRouterRaw(prompt, { model, systemPrompt, timeout: options.timeout });
+    case 'gemini':
+      return callGeminiRaw(prompt, { model, systemPrompt, timeout: options.timeout });
+    default:
+      throw new Error(
+        `Unknown provider '${provider}'. Supported: ${Object.keys(PROVIDERS).join(', ')}. Set AI_PROVIDER in .env`
       );
-      console.error(`[OpenRouter] Response received in ${(Date.now() - startTime) / 1000}s`);
-      return response.data;
-    } catch (error) {
-      const duration = (Date.now() - startTime) / 1000;
-      let shouldRetry = false;
-      let errorType = 'Unknown Error';
-
-      if (error.response) {
-        if (error.response.status >= 500 && error.response.status < 600) {
-          shouldRetry = true;
-          errorType = `Server Error (${error.response.status})`;
-        } else {
-          errorType = `Client Error (${error.response.status})`;
-        }
-      } else {
-        errorType = error.message;
-      }
-
-      console.error(`🔴 OpenRouter Attempt ${attempt}/${MAX_RETRIES} Failed (${errorType}) after ${duration}s`);
-
-      if (shouldRetry && attempt < MAX_RETRIES) {
-        await new Promise(resolve => setTimeout(resolve, 2000));
-        continue;
-      }
-      throw error;
-    }
   }
 }
 
-/**
- * Direct Google Gemini API implementation
- */
-async function callGeminiRaw(prompt, useSystemPrompt = true) {
-  if (!genAI) {
-    throw new Error('Google Generative AI not initialized. Check GEMINI_API_KEY.');
+async function callOpenRouterRaw(prompt, options = {}) {
+  const apiKey = getProviderKey('openrouter');
+  if (!apiKey) throw new Error('No OpenRouter API key. Set OPENROUTER_API_KEY in .env');
+
+  const { default: axios } = await import('axios');
+  const messages = [];
+  if (options.systemPrompt) messages.push({ role: 'system', content: options.systemPrompt });
+  messages.push({ role: 'user', content: prompt });
+
+  try {
+    const response = await axios.post(
+      `${PROVIDERS.openrouter.defaultBaseUrl}/chat/completions`,
+      { model: options.model || getModel('openrouter'), messages },
+      {
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'X-Title': 'Deep Thinker',
+          'HTTP-Referer': 'https://github.com/yasinozdgnn/deep-thinker',
+        },
+        timeout: options.timeout || 300000,
+      }
+    );
+    return response.data;
+  } catch (error) {
+    const status = error.response?.status;
+    if (status === 401) throw new Error('OpenRouter rejected the key (401). Check OPENROUTER_API_KEY.');
+    throw new Error(`OpenRouter request failed${status ? ` (${status})` : ''}: ${error.response?.data ? JSON.stringify(error.response.data).slice(0, 300) : error.message}`);
   }
+}
 
-  console.error(`[Gemini] Sending request...`);
-  const startTime = Date.now();
+async function callGeminiRaw(prompt, options = {}) {
+  const apiKey = getProviderKey('gemini');
+  if (!apiKey) throw new Error('No Gemini API key. Set GEMINI_API_KEY in .env');
 
-  const model = genAI.getGenerativeModel({
-    model: process.env.GEMINI_MODEL || 'gemma-4-31b-it',
-    systemInstruction: useSystemPrompt ? DEEP_THINKING_SYSTEM_PROMPT : undefined
+  const { GoogleGenerativeAI } = await import('@google/generative-ai');
+  const client = new GoogleGenerativeAI(apiKey);
+  const model = client.getGenerativeModel({
+    model: options.model || getModel('gemini'),
+    ...(options.systemPrompt ? { systemInstruction: options.systemPrompt } : {}),
   });
 
-  const safePrompt = (prompt && typeof prompt === 'string' && prompt.trim().length > 0) 
-    ? prompt : "Hello (Empty prompt received)";
-
-  const result = await model.generateContent(safePrompt);
-  const response = await result.response;
-  const text = response.text();
-
-  console.error(`[Gemini] Response received in ${(Date.now() - startTime) / 1000}s`);
-
-  return {
-    choices: [{
-      message: { content: text, role: 'assistant' }
-    }]
-  };
+  try {
+    const result = await model.generateContent(prompt);
+    const text = result.response.text();
+    return { choices: [{ message: { role: 'assistant', content: text } }] };
+  } catch (error) {
+    throw new Error(`Gemini request failed: ${error.message}`);
+  }
 }
 
 /**
- * Simple text response
+ * Plain text answer.
+ *
+ * One measured failure mode is handled explicitly: when the model burns the whole
+ * `max_tokens` budget on reasoning it returns `finish_reason: "length"` with an EMPTY
+ * content field. That is retried once with double the budget instead of surfacing a
+ * meaningless "no content" error to every caller.
  */
-export async function callAI(prompt) {
-  const data = await callAIRaw(prompt);
-  return data.choices[0].message.content;
+export async function callAI(prompt, optionsOrBoolean = {}) {
+  const options = normalizeOptions(optionsOrBoolean);
+  const first = await callAIRaw(prompt, options);
+  const firstContent = first?.choices?.[0]?.message?.content;
+  const firstFinish = first?.choices?.[0]?.finish_reason;
+
+  if (typeof firstContent === 'string' && firstContent.trim() !== '') {
+    return firstContent;
+  }
+
+  const reasoningTokens = first?.usage?.completion_tokens_details?.reasoning_tokens
+    ?? first?.usage?.completion_tokens
+    ?? null;
+  const budget = options.maxTokens || getMaxTokens();
+
+  if (firstFinish === 'length') {
+    const retry = await callAIRaw(prompt, { ...options, maxTokens: Math.min(budget * 2, 131072) });
+    const retryContent = retry?.choices?.[0]?.message?.content;
+    if (typeof retryContent === 'string' && retryContent.trim() !== '') {
+      return retryContent;
+    }
+    throw new Error(
+      `Model produced only reasoning and no answer (finish_reason=length, reasoning_tokens=${reasoningTokens ?? '?'}) ` +
+        `even after retrying with max_tokens=${Math.min(budget * 2, 131072)}. ` +
+        `The prompt is probably too large — reduce the input or raise AI_MAX_TOKENS.`
+    );
+  }
+
+  const snippet = JSON.stringify(first || {}).slice(0, 240);
+  throw new Error(
+    `AI returned no usable content (finish_reason=${firstFinish ?? 'unknown'}, reasoning_tokens=${reasoningTokens ?? '?'}): ${snippet}`
+  );
 }
 
 /**
- * Response with thinking/reasoning
+ * Structured answer. Parses the reply defensively (fences, prose, trailing commas)
+ * and throws an error that names the problem instead of returning a half object.
  */
-export async function callAIWithThinking(prompt) {
-  const data = await callAIRaw(prompt);
-  const message = data.choices[0].message;
+export async function callAIJson(prompt, optionsOrBoolean = {}) {
+  const options = normalizeOptions(optionsOrBoolean);
+  const instruction = `${prompt}
 
+Return ONLY one JSON object. No prose, no markdown fence, no explanation.`;
+
+  const text = await callAI(instruction, { ...options, useSystemPrompt: options.useSystemPrompt === true });
+  const parsed = robustJSONParse(text);
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error(`Expected a JSON object from the model, got: ${text.slice(0, 240).replace(/\s+/g, ' ')}`);
+  }
+  return parsed;
+}
+
+/** Answer with the reasoning section separated, when the provider exposes it. */
+export async function callAIWithThinking(prompt, optionsOrBoolean = {}) {
+  const data = await callAIRaw(prompt, optionsOrBoolean);
+  const message = data?.choices?.[0]?.message || {};
   const thinking =
-    message.reasoning_content ||
-    message.thinking_content ||
-    message.reasoning ||
-    message.thinking ||
-    null;
+    message.reasoning_content || message.thinking_content || message.reasoning || message.thinking || null;
+  const content = message.content || '';
 
-  const content = message.content;
-
-  let output = '';
+  let formatted = '';
   if (thinking) {
-    output += '## Thinking Process\n\n';
-    output += '<details>\n<summary>Click to expand thinking process...</summary>\n\n';
-    output += (typeof thinking === 'string') ? thinking : JSON.stringify(thinking);
-    output += '\n\n</details>\n\n---\n\n';
+    formatted += '## Thinking Process\n\n<details>\n<summary>Click to expand thinking process...</summary>\n\n';
+    formatted += typeof thinking === 'string' ? thinking : JSON.stringify(thinking);
+    formatted += '\n\n</details>\n\n---\n\n';
   }
-  output += '## Response\n\n';
-  output += content;
+  formatted += `## Response\n\n${content}`;
 
-  return { thinking, content, formatted: output };
+  return { thinking, content, formatted };
+}
+
+/** Streaming call used by the interactive CLI. */
+export async function callAIStreaming(prompt, onChunk, optionsOrBoolean = {}) {
+  const options = normalizeOptions(optionsOrBoolean);
+  const provider = normalizeProvider(options.provider || getProvider());
+  const systemPrompt =
+    options.systemPrompt !== undefined
+      ? options.systemPrompt
+      : options.useSystemPrompt === false
+        ? ''
+        : DEEP_THINKING_SYSTEM_PROMPT;
+
+  const model = options.model || getModel(provider);
+
+  if (provider === 'go') return callGoStreaming(prompt, onChunk, { model, systemPrompt, timeout: options.timeout });
+  if (provider === 'zen') return callZenStreaming(prompt, onChunk, { model, systemPrompt, timeout: options.timeout });
+
+  // OpenRouter / Gemini streaming
+  if (provider === 'gemini') {
+    const apiKey = getProviderKey('gemini');
+    if (!apiKey) throw new Error('No Gemini API key. Set GEMINI_API_KEY in .env');
+    const { GoogleGenerativeAI } = await import('@google/generative-ai');
+    const client = new GoogleGenerativeAI(apiKey);
+    const genModel = client.getGenerativeModel({
+      model,
+      ...(systemPrompt ? { systemInstruction: systemPrompt } : {}),
+    });
+    const result = await genModel.generateContentStream(prompt);
+    let content = '';
+    for await (const chunk of result.stream) {
+      const text = chunk.text();
+      content += text;
+      onChunk?.({ type: 'content', chunk: text });
+    }
+    return { thinking: '', content };
+  }
+
+  const apiKey = getProviderKey('openrouter');
+  if (!apiKey) throw new Error('No OpenRouter API key. Set OPENROUTER_API_KEY in .env');
+  const { default: axios } = await import('axios');
+  const messages = [];
+  if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
+  messages.push({ role: 'user', content: prompt });
+
+  const response = await axios.post(
+    `${PROVIDERS.openrouter.defaultBaseUrl}/chat/completions`,
+    { model, messages, stream: true },
+    {
+      headers: { Authorization: `Bearer ${apiKey}`, 'X-Title': 'Deep Thinker' },
+      responseType: 'stream',
+      timeout: options.timeout || 300000,
+    }
+  );
+  return readSseStream(response.data, onChunk);
 }
 
 /**
- * Streaming response
+ * Extract a code block from a model answer.
+ * Returns null when there is no fenced block — callers must not treat the whole
+ * prose answer as source code (that used to overwrite real files with chatter).
  */
-export async function callAIStreaming(prompt, onChunk, useSystemPrompt = true) {
-  if (AI_PROVIDER === 'gemini') {
-    return await callGeminiStreaming(prompt, onChunk, useSystemPrompt);
-  }
-
-  if (AI_PROVIDER === 'zen') {
-    return await callZenStreaming(prompt, onChunk, useSystemPrompt);
-  }
-
-  // Default: OpenRouter streaming
-  return await callOpenRouterStreaming(prompt, onChunk, useSystemPrompt);
-}
-
-async function callOpenRouterStreaming(prompt, onChunk, useSystemPrompt = true) {
-  const { default: axios } = await import('axios');
-  if (!OPENROUTER_API_KEY) {
-    throw new Error('OPENROUTER_API_KEY environment variable is not set!');
-  }
-
-  const messages = [];
-  if (useSystemPrompt) messages.push({ role: 'system', content: DEEP_THINKING_SYSTEM_PROMPT });
-  messages.push({ role: 'user', content: prompt });
-
-  const response = await axios.post(
-    'https://openrouter.ai/api/v1/chat/completions',
-    { model: OPENROUTER_MODEL, messages, stream: true, reasoning: { enabled: true } },
-    {
-      headers: {
-        Authorization: `Bearer ${OPENROUTER_API_KEY}`,
-        'X-Title': 'Deep Thinker MCP'
-      },
-      responseType: 'stream',
-      timeout: 0
-    }
-  );
-
-  let fullReasoning = '';
-  let fullContent = '';
-
-  return new Promise((resolve, reject) => {
-    response.data.on('data', (chunk) => {
-      const lines = chunk.toString().split('\n').filter(line => line.trim() !== '');
-      for (const line of lines) {
-        if (line.includes('data: [DONE]')) return;
-        if (line.startsWith('data: ')) {
-          try {
-            const data = JSON.parse(line.replace('data: ', ''));
-            const delta = data.choices[0].delta;
-            const reasoning = delta.reasoning_content || delta.reasoning || delta.thinking || delta.thought || '';
-            const content = delta.content || '';
-
-            if (reasoning) {
-              fullReasoning += reasoning;
-              onChunk({ type: 'reasoning', chunk: reasoning });
-            }
-            if (content) {
-              fullContent += content;
-              onChunk({ type: 'content', chunk: content });
-            }
-          } catch (e) {}
-        }
-      }
-    });
-
-    response.data.on('end', () => resolve({ thinking: fullReasoning, content: fullContent }));
-    response.data.on('error', (err) => reject(err));
-  });
-}
-
-async function callZenStreaming(prompt, onChunk, useSystemPrompt = true) {
-  const { default: axios } = await import('axios');
-  const messages = [];
-  if (useSystemPrompt) messages.push({ role: 'system', content: DEEP_THINKING_SYSTEM_PROMPT });
-  messages.push({ role: 'user', content: prompt });
-
-  const response = await axios.post(
-    `https://opencode.ai/zen/v1/chat/completions`,
-    { model: ZEN_MODEL, messages, stream: true },
-    {
-      headers: {
-        Authorization: `Bearer ${ZEN_API_KEY}`,
-        'Content-Type': 'application/json'
-      },
-      responseType: 'stream',
-      timeout: 0
-    }
-  );
-
-  let fullContent = '';
-  return new Promise((resolve, reject) => {
-    response.data.on('data', (chunk) => {
-      const lines = chunk.toString().split('\n').filter(line => line.trim() !== '');
-      for (const line of lines) {
-        if (line.includes('data: [DONE]')) return;
-        if (line.startsWith('data: ')) {
-          try {
-            const data = JSON.parse(line.replace('data: ', ''));
-            const content = data.choices[0]?.delta?.content || '';
-            if (content) {
-              fullContent += content;
-              onChunk({ type: 'content', chunk: content });
-            }
-          } catch (e) {}
-        }
-      }
-    });
-    response.data.on('end', () => resolve({ thinking: '', content: fullContent }));
-    response.data.on('error', (err) => reject(err));
-  });
-}
-
-async function callGeminiStreaming(prompt, onChunk, useSystemPrompt = true) {
-  if (!genAI) throw new Error('Google Generative AI not initialized');
-  
-  const model = genAI.getGenerativeModel({
-    model: process.env.GEMINI_MODEL || 'gemma-4-31b-it',
-    systemInstruction: useSystemPrompt ? DEEP_THINKING_SYSTEM_PROMPT : undefined
-  });
-
-  const result = await model.generateContentStream(prompt);
-  let fullContent = '';
-
-  for await (const chunk of result.stream) {
-    const chunkText = chunk.text();
-    fullContent += chunkText;
-    onChunk({ type: 'content', chunk: chunkText });
-  }
-
-  return { thinking: '', content: fullContent };
-}
-
 export function extractCodeFromResponse(response) {
-  if (!response || typeof response !== 'string') return response || '';
-  const codeBlockRegex = /```(?:\w+)?\n([\s\S]*?)```/g;
-  const matches = [...response.matchAll(codeBlockRegex)];
-  if (matches.length > 0) {
-    return matches.map((m) => m[1]).join('\n\n');
-  }
-  return response;
+  if (!response || typeof response !== 'string') return null;
+  const matches = [...response.matchAll(/```[a-zA-Z0-9+#._-]*\n([\s\S]*?)```/g)];
+  if (matches.length === 0) return null;
+  return matches.map((m) => m[1]).join('\n\n');
+}
+
+/** Same as extractCodeFromResponse but falls back to the input when no fence exists. */
+export function extractCodeOrOriginal(response) {
+  return extractCodeFromResponse(response) ?? (typeof response === 'string' ? response : '');
 }
